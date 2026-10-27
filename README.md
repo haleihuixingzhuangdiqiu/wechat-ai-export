@@ -1,21 +1,25 @@
 # 微信 AI 导出：私有预构建恢复包
 
-此仓库用于保存本人已修改的微信 **4.1.13（269602）** 的固定版本说明；完整预构建 App 位于私有 GitHub Release 的 DMG 中，不放入 Git 历史。仅支持 **Apple Silicon（arm64）、macOS 26+**。`release.json` 和 `SHA256SUMS` 记录最终包的大小、SHA-256、构建 source ID 及组件身份；未生成有效哈希的准备清单不能用于下载恢复。
+此仓库用于保存本人已修改的微信 **4.1.13（269602）** 的固定版本说明；完整预构建 App 以 **79 个有序分片**存放在私有 GitHub Release；脚本自动还原为原始 DMG，不放入 Git 历史。仅支持 **Apple Silicon（arm64）、macOS 26+**。`release.json` 和 `SHA256SUMS` 记录最终包的大小、SHA-256、构建 source ID 及组件身份；未生成有效哈希的准备清单不能用于下载恢复。
 
 ## 快速恢复
 
-1. 登录有权访问此私有仓库的 GitHub 账号，进入 [Releases](https://github.com/haleihuixingzhuangdiqiu/wechat-ai-export/releases)，下载标记为 `v4.1.13-ai.20261027` 的 `WeChat-AI-4.1.13-arm64-macOS26.dmg`。未来的 latest 如指向其他版本，请按该版本清单核验，不混用哈希。
-2. 在当前 Mac 上自行**正常退出微信**。不要在微信运行时覆盖 App。
-3. 按发布的 `SHA256SUMS` 检查下载文件，再打开 DMG，把 `WeChat.app` 拖到 `Applications`。这是手动恢复，未提供自动替换、自动退出或自动启动功能。
-4. 在 Finder 推出镜像后，按 macOS 的正常安全确认流程首次打开。此修改版保留现有签名，没有新增 Apple 公证，不承诺新机器免安全提示。不要关闭 Gatekeeper/SIP、移除隔离标记或重新签名来跳过检查。
-
-已安装并授权 GitHub CLI 的用户，也可在想要保存这个小仓库的目录中执行：
+推荐使用已安装的 **GitHub CLI（gh）**，先用有权访问本私有仓库的账号完成 `gh auth login`。在想保存这个小仓库的目录中执行：
 
 ```bash
 gh repo clone haleihuixingzhuangdiqiu/wechat-ai-export wechat-ai-export && bash ./wechat-ai-export/download.command
 ```
 
-若本地已有同名目录，请在该仓库目录运行 `bash ./download.command`，不要覆盖已有目录。脚本只下载**固定 tag 和精确文件名**，按仓库内固定哈希与大小核验，再验证镜像并只读挂载、打开安装窗口；最终仍须手动拖入 Applications。它要求微信已退出，缺少 CLI/私有权限、清单未完成或哈希不符时会停止，不会覆盖以前下载的文件。
+若本地已有同名目录，请在这份仓库目录运行 `bash ./download.command`，不要覆盖已有目录。
+
+1. 自行**正常退出微信**后运行脚本；脚本检测到微信正在运行会停止，不会替你退出。
+2. 脚本从固定 Release `v4.1.13-ai.20261027` 下载 79 个分片，每批最多 4 个。逐片核验大小和 SHA-256，再按清单顺序自动合并为 `WeChat-AI-4.1.13-arm64-macOS26.dmg`；合并后再次核验完整 DMG 大小和 SHA-256、验证镜像，再只读挂载并打开安装窗口。**不需要手动下载或合并分片**；Release 中的分片只是存储方式，没有单独的整包 DMG 下载项。
+3. 把镜像里的 `WeChat.app` 手动拖到 `Applications`。脚本不会自动覆盖、安装或启动微信；成功后保留这次下载供使用，失败时等待自己的下载任务结束再清理本次目录，不覆盖以前的下载。
+4. 使用后在 Finder 推出镜像，按 macOS 的正常安全确认流程首次打开。此修改版保留现有签名，没有新增 Apple 公证，不承诺新机器免安全提示。不要关闭 Gatekeeper/SIP、移除隔离标记或重新签名来跳过检查。
+
+也可登录 GitHub，在仓库页面选择 **Code → Download ZIP**，解压后在该目录运行 `bash ./download.command`。这只取得说明、脚本和固定清单，**Code ZIP 不包含 App/全部分片**；脚本仍需本机的 `gh` 及其私有仓库授权。不要在网页逐个下载 79 个文件。
+
+固定清单同时保留每片和完整 DMG 的哈希。缺少 CLI/私有权限、分片缺失、大小或哈希不符时停止；不会静默改用其他版本或尝试不存在的整包下载。实际还原的 DMG 字节与此前核验的整包一致，传输拆分不重新打包或签名 App。
 
 ## 包含什么
 
