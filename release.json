@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "status": "verified_prebuilt_release",
+  "repository": "haleihuixingzhuangdiqiu/wechat-ai-export",
+  "repository_visibility_required": "PRIVATE",
+  "tag": "v4.1.13-ai.20261027",
+  "app": {
+    "version": "4.1.13",
+    "build": "269602",
+    "source_id": "631f7af54d08f346141f4f3cc9502444224a5e8174436c1abf9c1a452a6b1b63"
+  },
+  "compatibility": {
+    "architecture": "arm64",
+    "minimum_macos": "26.0",
+    "tested_platform": "Apple Silicon / macOS 26",
+    "speech_assets_first_use_download_may_be_required": true,
+    "bundled_wxgf_provider": true,
+    "provider_runtime_loading_on_new_mac_guaranteed": false
+  },
+  "asset": {
+    "name": "WeChat-AI-4.1.13-arm64-macOS26.dmg",
+    "bytes": 661789038,
+    "sha256": "2981b4f037c9b6f76980e5786896d5e4e8c68fd6020f0e16a74e167dbaf1c177"
+  },
+  "component_sha256": {
+    "plugin": "2438b646875025f4dd7ed7792337c3769891f67b1a8dcf90115c4760d0ddd729",
+    "ui": "5ac307922564281a86177299b00a2efb845995f15ebe69e28257c279bfeca5be",
+    "resource": "0e89e2e2d1fcbf9eb7d08f7767e115c05cf1ea723c9491737f4c8e8769471f68",
+    "provider": "c8051a109fe0270e321e218933a76490e0680fdf2b8606dad363fc25f9b721fe",
+    "facade": "e0ab9b1b16e994e7cd6d672570dc3782d37b4b47186930622d715439fca46f82"
+  },
+  "signature": {
+    "retained_existing_signature": true,
+    "resigned": false,
+    "new_apple_notarization": false,
+    "strict_source_stage_mounted_verification_passed": true,
+    "source_preflight_error": null
+  },
+  "privacy": {
+    "scope": "App bundle only; App Store receipt and App Store/account-associated extended attributes omitted; no external user-data trees copied.",
+    "intended_includes_chats": false,
+    "intended_includes_login_session": false,
+    "intended_includes_private_keys": false,
+    "intended_includes_account_device_receipt": false,
+    "completed_package_privacy_checks": true,
+    "receipt_omitted": true,
+    "includes_chats": false,
+    "includes_login_session": false,
+    "includes_private_keys": false,
+    "includes_account_device_receipt": false,
+    "retained_xattr_names": [
+      "com.apple.provenance"
+    ],
+    "retained_xattr_note": "Only the OS-managed 11-byte provenance attribute remained after clearing the staging copy; no security protection disabled and no raw attribute value published."
+  },
+  "publication": {
+    "repository_visibility": "PRIVATE",
+    "release_tag": "v4.1.13-ai.20261027"
+  },
+  "bundle_manifest_sha256": "b28f11dcc8a463efafa2b987e7a2b7b8183fc6cf89b5283729515b91b4495044"
+}
