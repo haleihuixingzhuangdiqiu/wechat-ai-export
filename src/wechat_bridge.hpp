@@ -150,6 +150,14 @@ public:
                          const std::string& text,
                          std::string& errOut);
 
+    // Send a native SILK_V3 voice message (type=34, voiceformat=4) to an exact
+    // chat_id via MakeVoiceSendMsgData (0x3b8aa2c) + MessageCenter::SendMessage.
+    // Caller MUST enforce opt-in allowlist & rate limits before invoking.
+    bool sendVoiceMessage(const std::string& chatId,
+                          const std::vector<uint8_t>& silkBytes,
+                          uint32_t durationMs,
+                          std::string& errOut);
+
 private:
     WeChatBridge() = default;
 

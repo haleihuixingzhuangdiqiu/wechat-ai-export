@@ -2,13 +2,16 @@
 """wxexport - 微信后台静默 AI 导出命令行工具（支持源文件 + 语音转文字 + 完整溯源）."""
 
 import argparse
+import base64
 import datetime
 import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -390,6 +393,316 @@ def cmd_send(args):
     return 0
 
 
+def default_tts_python() -> Path:
+    env_py = os.environ.get("WXEXPORT_TTS_PYTHON")
+    if env_py:
+        return Path(env_py).expanduser()
+    return Path.home() / ".local/share/wxexport-tts-venv/bin/python"
+
+
+def default_voice_profile_path() -> Path:
+    env_p = os.environ.get("WXEXPORT_VOICE_PROFILE")
+    if env_p:
+        return Path(env_p).expanduser()
+    return Path.home() / ".config/wxexport/voice_profile/profile.json"
+
+
+def find_ffmpeg() -> str:
+    for cand in (shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise RuntimeError("未找到 ffmpeg，请先安装（例如 brew install ffmpeg）。")
+
+
+def load_voice_profile() -> dict:
+    p = default_voice_profile_path()
+    if not p.is_file():
+        raise RuntimeError(
+            f"未找到本机声音配置文件：{p}\n"
+            "请先运行 `wxexport voice-profile set --audio <参考录音> --text <参考台词>` 配置你的参考语音。"
+        )
+    data = json.loads(p.read_text("utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError(f"声音配置文件格式无效：{p}")
+    return data
+
+
+def synthesize_voice_wav(text: str, out_wav: Path, model: str, ref_audio: str, ref_text: str, lang_code: str) -> None:
+    tts_py = default_tts_python()
+    if not tts_py.is_file():
+        raise RuntimeError(
+            f"未找到本地语音克隆 Python 环境：{tts_py}\n"
+            "请确认已安装 mlx-audio 与 pilk。"
+        )
+    if not ref_audio or not Path(ref_audio).expanduser().is_file():
+        raise RuntimeError(f"参考音频文件不存在：{ref_audio}")
+
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="wxtts_") as tmpd:
+        prefix = Path(tmpd) / "gen"
+        cmd = [
+            str(tts_py), "-m", "mlx_audio.tts.generate",
+            "--model", model,
+            "--ref_audio", str(Path(ref_audio).expanduser()),
+            "--ref_text", ref_text,
+            "--lang_code", lang_code,
+            "--text", text,
+            "--file_prefix", str(prefix),
+            "--audio_format", "wav",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(f"本机 MLX 语音合成失败 (exit {res.returncode}):\n{err[-800:]}")
+        cands = sorted(Path(tmpd).glob("gen*.wav"))
+        if not cands:
+            raise RuntimeError("MLX 语音合成未生成 WAV 输出文件。")
+        if len(cands) == 1:
+            shutil.copy2(cands[0], out_wav)
+        else:
+            def _seg_key(path_obj: Path):
+                m = re.search(r"(\d+)$", path_obj.stem)
+                return (0, int(m.group(1)), path_obj.name) if m else (1, 0, path_obj.name)
+
+            ordered = sorted(cands, key=_seg_key)
+            ffmpeg = find_ffmpeg()
+            ff_cmd = [ffmpeg, "-y"]
+            for seg in ordered:
+                ff_cmd.extend(["-i", str(seg)])
+            filter_inputs = "".join(f"[{i}:a]" for i in range(len(ordered)))
+            ff_cmd.extend([
+                "-filter_complex", f"{filter_inputs}concat=n={len(ordered)}:v=0:a=1[out]",
+                "-map", "[out]", "-ar", "24000", "-ac", "1", str(out_wav),
+            ])
+            cat_res = subprocess.run(ff_cmd, capture_output=True, text=True)
+            if cat_res.returncode != 0 or not out_wav.is_file():
+                raise RuntimeError(
+                    f"合并 MLX 多段语音（{len(ordered)} 段）失败：{(cat_res.stderr or '')[-400:]}"
+                )
+
+
+def encode_audio_to_silk(audio_path: Path) -> tuple[bytes, int]:
+    tts_py = default_tts_python()
+    if not tts_py.is_file():
+        raise RuntimeError(f"未找到 SILK 编码 Python 环境（含 pilk）：{tts_py}")
+    ffmpeg = find_ffmpeg()
+    with tempfile.TemporaryDirectory(prefix="wxsilk_") as tmpd:
+        pcm_path = Path(tmpd) / "audio.pcm"
+        silk_path = Path(tmpd) / "audio.silk"
+        res = subprocess.run(
+            [ffmpeg, "-y", "-i", str(audio_path), "-f", "s16le", "-ar", "24000", "-ac", "1", str(pcm_path)],
+            capture_output=True, text=True,
+        )
+        if res.returncode != 0 or not pcm_path.is_file():
+            raise RuntimeError(f"ffmpeg 转码 PCM 失败：{(res.stderr or '')[-400:]}")
+        pcm_bytes = pcm_path.stat().st_size
+        duration_ms = int(round(pcm_bytes / (24000 * 2) * 1000))
+        if duration_ms < 1000:
+            duration_ms = 1000
+        if duration_ms > 60000:
+            raise RuntimeError(f"合成语音时长 {duration_ms / 1000:.1f}s 超过微信单条 60 秒上限，请拆分短句。")
+
+        enc_code = (
+            "import sys, pilk; "
+            "pilk.encode(sys.argv[1], sys.argv[2], pcm_rate=24000, tencent=True)"
+        )
+        res2 = subprocess.run([str(tts_py), "-c", enc_code, str(pcm_path), str(silk_path)], capture_output=True, text=True)
+        if res2.returncode != 0 or not silk_path.is_file():
+            raise RuntimeError(f"pilk SILK_V3 编码失败：{(res2.stderr or res2.stdout or '')[-400:]}")
+        return silk_path.read_bytes(), duration_ms
+
+
+def cmd_voice_profile(args):
+    p = default_voice_profile_path()
+    if args.action == "status":
+        tts_py = default_tts_python()
+        info = {
+            "profile_path": str(p),
+            "profile_exists": p.is_file(),
+            "tts_python": str(tts_py),
+            "tts_env_ready": tts_py.is_file(),
+        }
+        if p.is_file():
+            try:
+                info["profile"] = json.loads(p.read_text("utf-8"))
+                ra = info["profile"].get("ref_audio", "")
+                info["ref_audio_exists"] = bool(ra and Path(ra).expanduser().is_file())
+            except Exception as e:
+                info["error"] = str(e)
+        if args.json:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        else:
+            print(f"配置文件  : {p} ({'存在' if info['profile_exists'] else '未配置'})")
+            print(f"TTS 环境  : {tts_py} ({'就绪' if info['tts_env_ready'] else '缺失'})")
+            if "profile" in info:
+                pr = info["profile"]
+                print(f"克隆模型  : {pr.get('model')}")
+                print(f"参考音频  : {pr.get('ref_audio')} ({'存在' if info.get('ref_audio_exists') else '缺失'})")
+                print(f"参考台词  : {pr.get('ref_text')}")
+                print(f"默认语言  : {pr.get('lang_code', 'Chinese')}")
+        return 0
+
+    if args.action == "set":
+        if not args.audio or not args.text:
+            print("错误：set 需要同时指定 --audio 和 --text。", file=sys.stderr)
+            return 2
+        src = Path(args.audio).expanduser().resolve()
+        if not src.is_file():
+            print(f"错误：参考音频不存在：{src}", file=sys.stderr)
+            return 2
+        ffmpeg = find_ffmpeg()
+        cur = {}
+        if p.is_file():
+            try:
+                parsed_cur = json.loads(p.read_text("utf-8"))
+                if isinstance(parsed_cur, dict):
+                    cur = parsed_cur
+            except Exception:
+                cur = {}
+
+        existed_dir = p.parent.exists()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if not existed_dir:
+            os.chmod(p.parent, 0o700)
+
+        stamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+        dst_wav = p.parent / f"{p.stem}_ref_{stamp}_{os.getpid()}.wav"
+        res = subprocess.run([ffmpeg, "-y", "-i", str(src), "-ar", "24000", "-ac", "1", str(dst_wav)], capture_output=True, text=True)
+        if res.returncode != 0 or not dst_wav.is_file():
+            dst_wav.unlink(missing_ok=True)
+            print(f"错误：参考音频转码 WAV 失败：{(res.stderr or '')[-400:]}", file=sys.stderr)
+            return 1
+        os.chmod(dst_wav, 0o600)
+
+        cur.update({
+            "model": args.model or cur.get("model") or "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit",
+            "ref_audio": str(dst_wav),
+            "ref_text": args.text,
+            "lang_code": args.lang or cur.get("lang_code") or "Chinese",
+        })
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        try:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, (json.dumps(cur, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(tmp, p)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            dst_wav.unlink(missing_ok=True)
+            raise
+
+        print(f"已更新本机声音配置：{p}")
+        return 0
+
+    if args.action == "test":
+        if not args.text:
+            print("错误：test 需要指定 --text。", file=sys.stderr)
+            return 2
+        pr = load_voice_profile()
+        out_wav = Path(args.output or "/tmp/wx_voice_test.wav").expanduser().resolve()
+        if not args.json:
+            print("正在本机 MLX 合成试听语音...", file=sys.stderr)
+        synthesize_voice_wav(
+            text=args.text,
+            out_wav=out_wav,
+            model=args.model or pr.get("model", "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit"),
+            ref_audio=args.audio or pr.get("ref_audio", ""),
+            ref_text=args.ref_text or pr.get("ref_text", ""),
+            lang_code=args.lang or pr.get("lang_code", "Chinese"),
+        )
+        print(f"试听音频已生成：{out_wav}")
+        return 0
+
+    return 2
+
+
+def cmd_send_voice(args):
+    sources = sum(1 for x in (bool(args.text or args.text_file or args.stdin), bool(args.audio), bool(args.silk)) if x)
+    if sources != 1:
+        print("错误：请从三者中精确选一种输入方式：(--text/--text-file/--stdin)、--audio 或 --silk。", file=sys.stderr)
+        return 2
+
+    silk_bytes = b""
+    duration_ms = 0
+    saved_wav = None
+
+    if args.silk:
+        sp = Path(args.silk).expanduser().resolve()
+        if not sp.is_file():
+            print(f"错误：SILK 文件不存在：{sp}", file=sys.stderr)
+            return 2
+        if not args.duration_ms:
+            print("错误：使用 --silk 时必须同时提供 --duration-ms。", file=sys.stderr)
+            return 2
+        silk_bytes = sp.read_bytes()
+        duration_ms = int(args.duration_ms)
+    elif args.audio:
+        ap = Path(args.audio).expanduser().resolve()
+        if not ap.is_file():
+            print(f"错误：音频文件不存在：{ap}", file=sys.stderr)
+            return 2
+        if not args.json:
+            print(f"正在将音频编码为微信 SILK_V3：{ap.name} ...", file=sys.stderr)
+        silk_bytes, duration_ms = encode_audio_to_silk(ap)
+    else:
+        text = args.text
+        if args.text_file:
+            text = Path(args.text_file).expanduser().read_text("utf-8")
+        elif args.stdin:
+            text = sys.stdin.read()
+        text = (text or "").strip()
+        if not text:
+            print("错误：要合成的语音文本不能为空。", file=sys.stderr)
+            return 2
+        pr = load_voice_profile()
+        model = args.model or pr.get("model", "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit")
+        ref_audio = args.ref_audio or pr.get("ref_audio", "")
+        ref_text = args.ref_text or pr.get("ref_text", "")
+        lang_code = args.lang or pr.get("lang_code", "Chinese")
+
+        with tempfile.TemporaryDirectory(prefix="wxsv_") as tmpd:
+            wav_path = Path(args.save_wav).expanduser().resolve() if args.save_wav else (Path(tmpd) / "synth.wav")
+            if not args.json:
+                print(f"正在使用本机克隆音色合成语音（{len(text)} 字）...", file=sys.stderr)
+            synthesize_voice_wav(text, wav_path, model, ref_audio, ref_text, lang_code)
+            if args.save_wav:
+                saved_wav = str(wav_path)
+            silk_bytes, duration_ms = encode_audio_to_silk(wav_path)
+
+    state, _ = load_server_state()
+    payload = {
+        "chat_id": args.chat_id,
+        "voice_silk_base64": base64.b64encode(silk_bytes).decode("ascii"),
+        "duration_ms": duration_ms,
+        "dry_run": bool(args.dry_run),
+    }
+    code, resp = api_request(state, "POST", "/v1/send-voice", body=payload, timeout=45)
+    if saved_wav:
+        resp["saved_wav"] = saved_wav
+    if args.json:
+        print(json.dumps(resp, ensure_ascii=False, indent=2))
+        return 0 if resp.get("ok") else 1
+
+    if not resp.get("ok"):
+        print(f"语音发送被拒绝/失败 (HTTP {code}): {resp.get('error')}", file=sys.stderr)
+        if resp.get("error") == "send_disabled":
+            print("提示：无头发送默认关闭。如需开启，请先运行 `wxexport allowlist add filehelper && wxexport allowlist enable`。", file=sys.stderr)
+        elif resp.get("error") == "chat_not_in_allowlist":
+            print(f"提示：会话 `{args.chat_id}` 不在白名单中。如需授权，请运行 `wxexport allowlist add {args.chat_id}`。", file=sys.stderr)
+        return 1
+
+    sec = resp.get("duration_ms", duration_ms) / 1000.0
+    if resp.get("dry_run"):
+        print(f"[DRY-RUN 预检通过，未实际发送] 目标：{resp.get('chat_display_name')} ({resp.get('chat_id')}) | 语音 {sec:.1f}s ({resp.get('voice_bytes')} 字节)")
+    else:
+        print(f"语音发送成功：{resp.get('chat_display_name')} ({resp.get('chat_id')}) | {sec:.1f}s ({resp.get('voice_bytes')} 字节)")
+    if saved_wav:
+        print(f"  合成试听 WAV：{saved_wav}")
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(prog="wxexport", description="微信后台静默 AI 导出命令行工具（支持源文件+转文字+完整溯源）")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -438,6 +751,34 @@ def main():
     p_sd.add_argument("--dry-run", action="store_true", help="仅预检白名单/登录态/显示名，不实际发出")
     p_sd.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_sd.set_defaults(func=cmd_send)
+
+    p_sv = sub.add_parser("send-voice", help="向白名单内精确 chat_id 后台静默发送微信原生语音条（支持本机 AI 声音克隆）")
+    p_sv.add_argument("--chat-id", required=True, help="目标精确会话 ID（严禁模糊群名；须先加入 allowlist）")
+    p_sv.add_argument("--text", help="要使用本机克隆音色合成并发送的文本内容")
+    p_sv.add_argument("--text-file", help="从本地 UTF-8 文件读取要合成的文本内容")
+    p_sv.add_argument("--stdin", action="store_true", help="从标准输入读取要合成的文本内容")
+    p_sv.add_argument("--audio", help="直接发送已有音频文件（wav/mp3/m4a/opus，自动转 SILK_V3）")
+    p_sv.add_argument("--silk", help="直接发送已编码好的 SILK_V3 文件（需配合 --duration-ms）")
+    p_sv.add_argument("--duration-ms", type=int, help="使用 --silk 时的语音时长（毫秒，1000..60000）")
+    p_sv.add_argument("--save-wav", help="额外保存一份合成后的 WAV 文件以便试听")
+    p_sv.add_argument("--model", help="临时覆盖 MLX TTS 模型名称")
+    p_sv.add_argument("--ref-audio", help="临时覆盖参考音频路径")
+    p_sv.add_argument("--ref-text", help="临时覆盖参考台词文本")
+    p_sv.add_argument("--lang", help="临时覆盖合成语言（默认 Chinese）")
+    p_sv.add_argument("--dry-run", action="store_true", help="仅完成合成/编码与服务端预检，不实际发出")
+    p_sv.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_sv.set_defaults(func=cmd_send_voice)
+
+    p_vp = sub.add_parser("voice-profile", help="管理本机 AI 声音克隆参考配置（~/.config/wxexport/voice_profile/profile.json）")
+    p_vp.add_argument("action", choices=["status", "set", "test"], help="操作类型")
+    p_vp.add_argument("--audio", help="参考音频路径（set/test 可用）")
+    p_vp.add_argument("--text", help="set 时为参考台词；test 时为要试听合成的文本")
+    p_vp.add_argument("--ref-text", help="test 时临时覆盖参考台词")
+    p_vp.add_argument("--model", help="指定 MLX 语音克隆模型")
+    p_vp.add_argument("--lang", help="指定语言（默认 Chinese）")
+    p_vp.add_argument("-o", "--output", help="test 时输出试听 WAV 路径")
+    p_vp.add_argument("--json", action="store_true", help="输出 JSON 格式（仅 status）")
+    p_vp.set_defaults(func=cmd_voice_profile)
 
     args = p.parse_args()
     try:

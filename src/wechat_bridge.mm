@@ -1797,4 +1797,125 @@ bool WeChatBridge::sendTextMessage(const std::string& chatId,
     return dispatched && ok;
 }
 
+bool WeChatBridge::sendVoiceMessage(const std::string& chatId,
+                                    const std::vector<uint8_t>& silkBytes,
+                                    uint32_t durationMs,
+                                    std::string& errOut) {
+    errOut.clear();
+    {
+        std::lock_guard<std::recursive_mutex> lk(bridgeMutex_);
+        if (!status_.ready) {
+            errOut = "headless bridge not ready: " + status_.error;
+            return false;
+        }
+    }
+    if (chatId.empty()) {
+        errOut = "empty chat_id";
+        return false;
+    }
+    if (silkBytes.size() < 12 || silkBytes.size() > 512 * 1024) {
+        errOut = "invalid voice payload size (must be 12..524288 bytes)";
+        return false;
+    }
+    bool validSilk = (silkBytes.size() >= 10 && silkBytes[0] == 0x02 &&
+                      std::memcmp(silkBytes.data() + 1, "#!SILK_V3", 9) == 0) ||
+                     (silkBytes.size() >= 9 &&
+                      std::memcmp(silkBytes.data(), "#!SILK_V3", 9) == 0);
+    if (!validSilk) {
+        errOut = "invalid voice payload header (expected SILK_V3)";
+        return false;
+    }
+    if (durationMs < 1000 || durationMs > 60000) {
+        errOut = "invalid duration_ms (must be 1000..60000)";
+        return false;
+    }
+
+    bool ok = false;
+    bool dispatched = runOnBusinessThread([&]() {
+        SharedPtrRaw a, b, mc;
+        if (!getMessageCenter(a, b, mc)) {
+            errOut = "not_logged_in: WeChat account session is unavailable";
+            return;
+        }
+
+        using StrAssignInitFn = void* (*)(void*, const char*, size_t);
+        using StrDtorFn = void (*)(void*);
+        auto assignInit = reinterpret_cast<StrAssignInitFn>(wechatBase_ + rva::kStdStringAssignInit);
+        auto strDtor = reinterpret_cast<StrDtorFn>(wechatBase_ + rva::kStdStringDtor);
+
+        // Build wechat.dylib-owned std::strings so both SSO and heap allocations match its allocator
+        alignas(16) uint8_t toUserBuf[24]{};
+        alignas(16) uint8_t voiceBuf[24]{};
+        assignInit(toUserBuf, chatId.data(), chatId.size());
+        assignInit(voiceBuf, reinterpret_cast<const char*>(silkBytes.data()), silkBytes.size());
+
+        // Matches WeChat 4.2.1.99 0x914b98..0x914bc8 exact VoiceExtra layout (48 bytes)
+        struct alignas(16) VoiceExtraRaw {
+            uint32_t voiceFormat = 4;     // +0x00: 4 = SILK_V3
+            uint32_t field04 = 3;         // +0x04: 3
+            uint32_t timeoutMs = 30000;   // +0x08: 30000ms (const @ 0x7545880)
+            uint32_t field0c = 0;         // +0x0c: 0
+            uint8_t  flag10 = 0;          // +0x10: 0
+            uint8_t  pad11[7]{};          // +0x11..+0x17
+            uint8_t  emptyStr[24]{};      // +0x18..+0x2f (empty wechat std::string)
+        } extra{};
+        uint32_t dur = durationMs;
+        uint64_t dummyArg0 = 0;
+
+        SharedPtrRaw sendData{};
+        void* fnMakeVoice = reinterpret_cast<void*>(wechatBase_ + rva::kMakeVoiceSendMsgData);
+        WXHLCallSret5(&dummyArg0, toUserBuf, voiceBuf, &dur, &extra, &sendData, fnMakeVoice);
+
+        if (!sendData.ptr) {
+            strDtor(voiceBuf);
+            strDtor(toUserBuf);
+            releaseShared(mc);
+            releaseShared(b);
+            releaseShared(a);
+            errOut = "MakeVoiceSendMsgData returned null";
+            return;
+        }
+
+        // Set message type = 34 (0x22 = voice), matching 0x3b88dfc..0x3b88e00
+        auto* rawBase = reinterpret_cast<uint8_t*>(sendData.ptr);
+        uint32_t msgType = 34;
+        std::memcpy(rawBase + send_msg::kType, &msgType, sizeof(msgType));
+
+        struct alignas(16) SendResultRaw {
+            uint32_t errType = 0;
+            uint32_t errCode = 0;
+            uint8_t  errMsgBuf[24]{};
+            SharedPtrRaw sentObj{};
+            uint8_t  pad[16]{};
+        } res{};
+
+        void* fnSend = reinterpret_cast<void*>(wechatBase_ + rva::kSendMessageSync);
+        WXHLCallSret2(mc.ptr, &sendData, &res, fnSend);
+
+        if (res.errType == 0 && res.errCode == 0) {
+            ok = true;
+        } else {
+            std::string nativeMsg;
+            safeReadLibcxxString(reinterpret_cast<uintptr_t>(res.errMsgBuf), nativeMsg, 1024);
+            errOut = "wechat_send_voice_failed: type=" + std::to_string(res.errType) +
+                     " code=" + std::to_string(res.errCode) +
+                     (nativeMsg.empty() ? "" : (" msg=" + nativeMsg));
+        }
+
+        releaseShared(res.sentObj);
+        strDtor(res.errMsgBuf);
+        releaseShared(sendData);
+        strDtor(voiceBuf);
+        strDtor(toUserBuf);
+        releaseShared(mc);
+        releaseShared(b);
+        releaseShared(a);
+    }, 30000);
+
+    if (!dispatched && errOut.empty()) {
+        errOut = "business loop dispatch timed out";
+    }
+    return dispatched && ok;
+}
+
 } // namespace wxheadless

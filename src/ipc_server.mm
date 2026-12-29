@@ -726,6 +726,182 @@ void IpcServer::handleClient(int clientFd) {
             return;
         }
 
+        if (method == "POST" && path == "/v1/send-voice") {
+            NSData* bodyData = [NSData dataWithBytes:body.data() length:body.size()];
+            NSError* jsonErr = nil;
+            id parsed = [NSJSONSerialization JSONObjectWithData:bodyData options:0 error:&jsonErr];
+            if (![parsed isKindOfClass:[NSDictionary class]]) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json_body\"}");
+                return;
+            }
+            NSDictionary* j = parsed;
+            if (j[@"chat_name"] != nil) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"fuzzy_chat_name_not_allowed_for_send\"}");
+                return;
+            }
+            if (![j[@"chat_id"] isKindOfClass:[NSString class]] ||
+                ![j[@"voice_silk_base64"] isKindOfClass:[NSString class]]) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"chat_id_and_voice_silk_base64_required\"}");
+                return;
+            }
+            std::string chatId, silkB64;
+            if (!nsStringToStdStringStrict(j[@"chat_id"], chatId) ||
+                !nsStringToStdStringStrict(j[@"voice_silk_base64"], silkB64)) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_utf8_payload\"}");
+                return;
+            }
+            if (chatId.empty() || chatId.size() > 128) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_chat_id\"}");
+                return;
+            }
+            for (unsigned char c : chatId) {
+                if (c <= 0x20 || c == 0x7f) {
+                    sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_chat_id\"}");
+                    return;
+                }
+            }
+            id durVal = j[@"duration_ms"];
+            if (![durVal isKindOfClass:[NSNumber class]] ||
+                CFGetTypeID((__bridge CFTypeRef)durVal) == CFBooleanGetTypeID()) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"duration_ms_must_be_integer\"}");
+                return;
+            }
+            long long durLL = [durVal longLongValue];
+            double durD = [durVal doubleValue];
+            if (durD != static_cast<double>(durLL) || durLL < 1000 || durLL > 60000) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"duration_ms_must_be_1000_to_60000\"}");
+                return;
+            }
+            uint32_t durationMs = static_cast<uint32_t>(durLL);
+
+            bool dryRun = false;
+            id dryVal = j[@"dry_run"];
+            if (dryVal != nil) {
+                if (CFGetTypeID((__bridge CFTypeRef)dryVal) != CFBooleanGetTypeID()) {
+                    sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"dry_run_must_be_boolean\"}");
+                    return;
+                }
+                dryRun = [dryVal boolValue];
+            }
+
+            if (silkB64.empty() || silkB64.size() > 700000 || silkB64.find('\0') != std::string::npos) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"voice_silk_base64_invalid_size\"}");
+                return;
+            }
+            NSData* silkData = [[NSData alloc] initWithBase64EncodedString:j[@"voice_silk_base64"] options:0];
+            if (!silkData || silkData.length < 12 || silkData.length > 512 * 1024) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"voice_silk_base64_decode_failed\"}");
+                return;
+            }
+            const auto* sb = static_cast<const uint8_t*>(silkData.bytes);
+            bool validSilk = (silkData.length >= 10 && sb[0] == 0x02 && std::memcmp(sb + 1, "#!SILK_V3", 9) == 0) ||
+                             (silkData.length >= 9 && std::memcmp(sb, "#!SILK_V3", 9) == 0);
+            if (!validSilk) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"voice_payload_not_silk_v3\"}");
+                return;
+            }
+
+            std::lock_guard<std::mutex> slk(sendMutex_);
+            SendPolicy pol = loadSendPolicy();
+            if (!pol.enabled) {
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": @"send_disabled",
+                    @"policy_file": toNS(sendPolicyPath_),
+                };
+                sendHttpResponse(clientFd, 403, "Forbidden", jsonDump(resp));
+                return;
+            }
+            if (pol.allowlist.count(chatId) == 0) {
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": @"chat_not_in_allowlist",
+                    @"chat_id": toNS(chatId),
+                };
+                sendHttpResponse(clientFd, 403, "Forbidden", jsonDump(resp));
+                return;
+            }
+
+            auto st = WeChatBridge::shared().status();
+            if (!st.ready || !st.loggedIn) {
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": st.ready ? @"not_logged_in" : toNS("bridge_not_ready: " + st.error),
+                };
+                sendHttpResponse(clientFd, 503, "Service Unavailable", jsonDump(resp));
+                return;
+            }
+
+            std::string displayName = WeChatBridge::shared().resolveDisplayName(chatId);
+            if (dryRun) {
+                NSDictionary* resp = @{
+                    @"ok": @(true),
+                    @"dry_run": @(true),
+                    @"sent": @(false),
+                    @"chat_id": toNS(chatId),
+                    @"chat_display_name": toNS(displayName),
+                    @"voice_bytes": @(silkData.length),
+                    @"duration_ms": @(durationMs),
+                };
+                sendHttpResponse(clientFd, 200, "OK", jsonDump(resp));
+                return;
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            while (!recentSends_.empty() &&
+                   std::chrono::duration_cast<std::chrono::seconds>(now - recentSends_.front()).count() >= 60) {
+                recentSends_.pop_front();
+            }
+            auto itLast = lastSendByChat_.find(chatId);
+            if (itLast != lastSendByChat_.end()) {
+                auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - itLast->second).count();
+                if (elapsed < pol.minIntervalSeconds) {
+                    NSDictionary* resp = @{
+                        @"ok": @(false),
+                        @"error": @"rate_limited_per_chat",
+                        @"retry_after_seconds": @(pol.minIntervalSeconds - elapsed),
+                    };
+                    sendHttpResponse(clientFd, 429, "Too Many Requests", jsonDump(resp));
+                    return;
+                }
+            }
+            if (static_cast<int>(recentSends_.size()) >= pol.maxPerMinute) {
+                auto oldestElapsed = std::chrono::duration_cast<std::chrono::seconds>(now - recentSends_.front()).count();
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": @"rate_limited_global_per_minute",
+                    @"retry_after_seconds": @(std::max<long long>(1, 60 - oldestElapsed)),
+                };
+                sendHttpResponse(clientFd, 429, "Too Many Requests", jsonDump(resp));
+                return;
+            }
+
+            std::vector<uint8_t> silkVec(sb, sb + silkData.length);
+            std::string sendErr;
+            if (!WeChatBridge::shared().sendVoiceMessage(chatId, silkVec, durationMs, sendErr)) {
+                NSDictionary* resp = @{@"ok": @(false), @"error": toNS(sendErr)};
+                sendHttpResponse(clientFd, 502, "Bad Gateway", jsonDump(resp));
+                return;
+            }
+
+            auto doneAt = std::chrono::steady_clock::now();
+            recentSends_.push_back(doneAt);
+            lastSendByChat_[chatId] = doneAt;
+
+            NSDictionary* resp = @{
+                @"ok": @(true),
+                @"dry_run": @(false),
+                @"sent": @(true),
+                @"chat_id": toNS(chatId),
+                @"chat_display_name": toNS(displayName),
+                @"voice_bytes": @(silkVec.size()),
+                @"duration_ms": @(durationMs),
+                @"sent_at": @(static_cast<long long>(std::time(nullptr))),
+            };
+            sendHttpResponse(clientFd, 200, "OK", jsonDump(resp));
+            return;
+        }
+
         if (method == "POST" && path == "/v1/cleanup") {
             NSData* bodyData = [NSData dataWithBytes:body.data() length:body.size()];
             id parsed = [NSJSONSerialization JSONObjectWithData:bodyData options:0 error:nil];
