@@ -52,6 +52,9 @@ inline constexpr uintptr_t kVoiceBind1                     = 0x00df554;
 inline constexpr uintptr_t kVoiceBind2                     = 0x00973f4;
 inline constexpr uintptr_t kVoiceBind3                     = 0x00e1710;
 inline constexpr uintptr_t kMakeSendMsgData                = 0x0693c44;
+inline constexpr uintptr_t kMakeImageSendMsgData           = 0x08922d0;
+inline constexpr uintptr_t kMakeVideoSendMsgData           = 0x12b7820;
+inline constexpr uintptr_t kMakeFileSendMsgData            = 0x0f06338;
 inline constexpr uintptr_t kMakeVoiceSendMsgData           = 0x3b8aa2c;
 inline constexpr uintptr_t kSendMessageSync                = 0x29e75d0;
 inline constexpr uintptr_t kStdStringAssignInit            = 0x001b050;
@@ -113,11 +116,18 @@ inline constexpr size_t kSize            = 0x330;
 inline constexpr size_t kCoreMsgPtr      = 0x238; // shared_ptr<CoreMessage>.ptr
 } // namespace msg_wrap
 
-// SendMessageData (0x5d8 bytes) created by MakeSendMsgData (0x693c44)
+// SendMessageData family (base + subclasses) verified offsets on 4.2.1.99
 namespace send_msg {
 inline constexpr size_t kToUser          = 0x090; // std::string (exact chat_id)
-inline constexpr size_t kType            = 0x0e4; // uint32_t (1 = text)
-inline constexpr size_t kTextContent     = 0x5a8; // std::string (UTF-8 text)
+inline constexpr size_t kType            = 0x0e4; // uint32_t (1=text, 3=image, 34=voice, 43=video, 49=appmsg/file)
+inline constexpr size_t kSubType         = 0x0e8; // uint32_t (6=file for type=49)
+inline constexpr size_t kMediaPath       = 0x0f0; // std::string (local image/video/file path)
+inline constexpr size_t kFileName        = 0x158; // std::string (display filename for file/video)
+inline constexpr size_t kFileSize        = 0x170; // uint64_t (byte size for file/video)
+inline constexpr size_t kTextContent     = 0x5a8; // std::string (UTF-8 text for type=1)
+inline constexpr size_t kVideoRawFlag    = 0x5a8; // uint8_t (1 = direct mp4 upload for type=43)
+inline constexpr size_t kVideoDuration   = 0x5bc; // uint32_t (duration seconds for type=43)
+inline constexpr size_t kVideoThumbPath  = 0x5c0; // std::string (cover JPEG path for type=43)
 } // namespace send_msg
 
 inline constexpr GuardEntry kWeChatGuards[] = {
@@ -149,6 +159,9 @@ inline constexpr GuardEntry kWeChatGuards[] = {
     {"VoiceBind2",                     rva::kVoiceBind2,                     {0xf4,0x4f,0xbe,0xa9,0xfd,0x7b,0x01,0xa9,0xfd,0x43,0x00,0x91,0xf3,0x03,0x00,0xaa}},
     {"VoiceBind3",                     rva::kVoiceBind3,                     {0xf4,0x4f,0xbe,0xa9,0xfd,0x7b,0x01,0xa9,0xfd,0x43,0x00,0x91,0x13,0x10,0x40,0xf9}},
     {"MakeSendMsgData",                rva::kMakeSendMsgData,                {0xf4,0x4f,0xbe,0xa9,0xfd,0x7b,0x01,0xa9,0xfd,0x43,0x00,0x91,0xf4,0x03,0x08,0xaa}},
+    {"MakeImageSendMsgData",           rva::kMakeImageSendMsgData,           {0xf4,0x4f,0xbe,0xa9,0xfd,0x7b,0x01,0xa9,0xfd,0x43,0x00,0x91,0xf4,0x03,0x08,0xaa}},
+    {"MakeVideoSendMsgData",           rva::kMakeVideoSendMsgData,           {0xf6,0x57,0xbd,0xa9,0xf4,0x4f,0x01,0xa9,0xfd,0x7b,0x02,0xa9,0xfd,0x83,0x00,0x91}},
+    {"MakeFileSendMsgData",            rva::kMakeFileSendMsgData,            {0xf4,0x4f,0xbe,0xa9,0xfd,0x7b,0x01,0xa9,0xfd,0x43,0x00,0x91,0xf4,0x03,0x08,0xaa}},
     {"MakeVoiceSendMsgData",           rva::kMakeVoiceSendMsgData,           {0xfa,0x67,0xbb,0xa9,0xf8,0x5f,0x01,0xa9,0xf6,0x57,0x02,0xa9,0xf4,0x4f,0x03,0xa9}},
     {"SendMessageSync",                rva::kSendMessageSync,                {0xff,0xc3,0x00,0xd1,0xf4,0x4f,0x01,0xa9,0xfd,0x7b,0x02,0xa9,0xfd,0x83,0x00,0x91}},
     {"StdStringAssignInit",            rva::kStdStringAssignInit,            {0xf4,0x4f,0xbe,0xa9,0xfd,0x7b,0x01,0xa9,0xfd,0x43,0x00,0x91,0xf4,0x03,0x02,0xaa}},

@@ -261,6 +261,18 @@ bool IpcServer::start() {
         stateFilePath_ = std::string(statePath.fileSystemRepresentation);
         NSString* policyPath = [dir stringByAppendingPathComponent:@"send_allowlist.json"];
         sendPolicyPath_ = std::string(policyPath.fileSystemRepresentation);
+
+        NSString* upDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wxheadless_uploads"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:upDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:@{NSFilePosixPermissions: @(0700)}
+                                                        error:nil];
+        char realBuf[PATH_MAX];
+        if (::realpath(upDir.fileSystemRepresentation, realBuf)) {
+            uploadDir_ = std::string(realBuf);
+        } else {
+            uploadDir_ = std::string(upDir.fileSystemRepresentation);
+        }
     }
 
     writeStateFile();
@@ -306,6 +318,7 @@ void IpcServer::writeStateFile() const {
             @"wechat_version": toNS(st.wechatVersion),
             @"ready": @(st.ready),
             @"staging_dir": toNS(HeadlessExporter::stagingDirectory()),
+            @"upload_dir": toNS(uploadDir_),
             @"started_at": @(static_cast<long long>(std::time(nullptr))),
         };
         std::string payload = jsonDump(d);
@@ -896,6 +909,237 @@ void IpcServer::handleClient(int clientFd) {
                 @"chat_display_name": toNS(displayName),
                 @"voice_bytes": @(silkVec.size()),
                 @"duration_ms": @(durationMs),
+                @"sent_at": @(static_cast<long long>(std::time(nullptr))),
+            };
+            sendHttpResponse(clientFd, 200, "OK", jsonDump(resp));
+            return;
+        }
+
+        if (method == "POST" && path == "/v1/send-media") {
+            NSData* bodyData = [NSData dataWithBytes:body.data() length:body.size()];
+            NSError* jsonErr = nil;
+            id parsed = [NSJSONSerialization JSONObjectWithData:bodyData options:0 error:&jsonErr];
+            if (![parsed isKindOfClass:[NSDictionary class]]) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json_body\"}");
+                return;
+            }
+            NSDictionary* j = parsed;
+            if (j[@"chat_name"] != nil) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"fuzzy_chat_name_not_allowed_for_send\"}");
+                return;
+            }
+            if (![j[@"chat_id"] isKindOfClass:[NSString class]] ||
+                ![j[@"kind"] isKindOfClass:[NSString class]] ||
+                ![j[@"staged_path"] isKindOfClass:[NSString class]]) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"chat_id_kind_and_staged_path_required\"}");
+                return;
+            }
+            std::string chatId, kind, rawStagedPath;
+            if (!nsStringToStdStringStrict(j[@"chat_id"], chatId) ||
+                !nsStringToStdStringStrict(j[@"kind"], kind) ||
+                !nsStringToStdStringStrict(j[@"staged_path"], rawStagedPath)) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_utf8_payload\"}");
+                return;
+            }
+            if (chatId.empty() || chatId.size() > 128) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_chat_id\"}");
+                return;
+            }
+            for (unsigned char c : chatId) {
+                if (c <= 0x20 || c == 0x7f) {
+                    sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_chat_id\"}");
+                    return;
+                }
+            }
+            if (kind != "image" && kind != "video" && kind != "file") {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_media_kind\"}");
+                return;
+            }
+
+            bool dryRun = false;
+            id dryVal = j[@"dry_run"];
+            if (dryVal != nil) {
+                if (CFGetTypeID((__bridge CFTypeRef)dryVal) != CFBooleanGetTypeID()) {
+                    sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"dry_run_must_be_boolean\"}");
+                    return;
+                }
+                dryRun = [dryVal boolValue];
+            }
+
+            // Strictly validate staged_path is a non-symlink regular file inside uploadDir_
+            auto validateStagedFile = [&](const std::string& p, long long maxBytes, std::string& outReal, long long& outSize) -> bool {
+                if (p.empty() || p.find('\0') != std::string::npos || uploadDir_.empty()) return false;
+                struct stat lst{};
+                if (::lstat(p.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode)) return false;
+                char resolved[PATH_MAX];
+                if (!::realpath(p.c_str(), resolved)) return false;
+                std::string rp(resolved);
+                std::string prefix = uploadDir_;
+                if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+                if (rp.size() <= prefix.size() || rp.compare(0, prefix.size(), prefix) != 0) return false;
+                if (lst.st_size <= 0 || lst.st_size > maxBytes) return false;
+                outReal = std::move(rp);
+                outSize = static_cast<long long>(lst.st_size);
+                return true;
+            };
+
+            long long maxMediaBytes = (kind == "image") ? (50LL * 1024 * 1024) : (200LL * 1024 * 1024);
+            std::string realPath;
+            long long mediaBytes = 0;
+            if (!validateStagedFile(rawStagedPath, maxMediaBytes, realPath, mediaBytes)) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_or_out_of_sandbox_staged_path\"}");
+                return;
+            }
+
+            std::string realThumbPath;
+            uint32_t durationSec = 0;
+            std::string displayFileName;
+
+            if (kind == "video") {
+                id durVal = j[@"duration_sec"];
+                if (![durVal isKindOfClass:[NSNumber class]] ||
+                    CFGetTypeID((__bridge CFTypeRef)durVal) == CFBooleanGetTypeID()) {
+                    sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"duration_sec_must_be_integer\"}");
+                    return;
+                }
+                long long durLL = [durVal longLongValue];
+                double durD = [durVal doubleValue];
+                if (durD != static_cast<double>(durLL) || durLL < 1 || durLL > 3600) {
+                    sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"duration_sec_must_be_1_to_3600\"}");
+                    return;
+                }
+                durationSec = static_cast<uint32_t>(durLL);
+                if (j[@"thumb_staged_path"] != nil) {
+                    std::string rawThumb;
+                    long long thumbBytes = 0;
+                    if (![j[@"thumb_staged_path"] isKindOfClass:[NSString class]] ||
+                        !nsStringToStdStringStrict(j[@"thumb_staged_path"], rawThumb) ||
+                        !validateStagedFile(rawThumb, 10LL * 1024 * 1024, realThumbPath, thumbBytes)) {
+                        sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_thumb_staged_path\"}");
+                        return;
+                    }
+                }
+            } else if (kind == "file") {
+                if (j[@"file_name"] != nil) {
+                    if (![j[@"file_name"] isKindOfClass:[NSString class]] ||
+                        !nsStringToStdStringStrict(j[@"file_name"], displayFileName)) {
+                        sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_file_name\"}");
+                        return;
+                    }
+                    if (displayFileName.empty() || displayFileName.size() > 255 ||
+                        displayFileName.find('/') != std::string::npos ||
+                        displayFileName.find('\0') != std::string::npos) {
+                        sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_file_name\"}");
+                        return;
+                    }
+                } else {
+                    size_t slash = realPath.rfind('/');
+                    displayFileName = (slash != std::string::npos) ? realPath.substr(slash + 1) : realPath;
+                }
+            }
+
+            std::lock_guard<std::mutex> slk(sendMutex_);
+            SendPolicy pol = loadSendPolicy();
+            if (!pol.enabled) {
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": @"send_disabled",
+                    @"policy_file": toNS(sendPolicyPath_),
+                };
+                sendHttpResponse(clientFd, 403, "Forbidden", jsonDump(resp));
+                return;
+            }
+            if (pol.allowlist.count(chatId) == 0) {
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": @"chat_not_in_allowlist",
+                    @"chat_id": toNS(chatId),
+                };
+                sendHttpResponse(clientFd, 403, "Forbidden", jsonDump(resp));
+                return;
+            }
+
+            auto st = WeChatBridge::shared().status();
+            if (!st.ready || !st.loggedIn) {
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": st.ready ? @"not_logged_in" : toNS("bridge_not_ready: " + st.error),
+                };
+                sendHttpResponse(clientFd, 503, "Service Unavailable", jsonDump(resp));
+                return;
+            }
+
+            std::string displayName = WeChatBridge::shared().resolveDisplayName(chatId);
+            if (dryRun) {
+                NSDictionary* resp = @{
+                    @"ok": @(true),
+                    @"dry_run": @(true),
+                    @"sent": @(false),
+                    @"kind": toNS(kind),
+                    @"chat_id": toNS(chatId),
+                    @"chat_display_name": toNS(displayName),
+                    @"media_bytes": @(mediaBytes),
+                };
+                sendHttpResponse(clientFd, 200, "OK", jsonDump(resp));
+                return;
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            while (!recentSends_.empty() &&
+                   std::chrono::duration_cast<std::chrono::seconds>(now - recentSends_.front()).count() >= 60) {
+                recentSends_.pop_front();
+            }
+            auto itLast = lastSendByChat_.find(chatId);
+            if (itLast != lastSendByChat_.end()) {
+                auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - itLast->second).count();
+                if (elapsed < pol.minIntervalSeconds) {
+                    NSDictionary* resp = @{
+                        @"ok": @(false),
+                        @"error": @"rate_limited_per_chat",
+                        @"retry_after_seconds": @(pol.minIntervalSeconds - elapsed),
+                    };
+                    sendHttpResponse(clientFd, 429, "Too Many Requests", jsonDump(resp));
+                    return;
+                }
+            }
+            if (static_cast<int>(recentSends_.size()) >= pol.maxPerMinute) {
+                auto oldestElapsed = std::chrono::duration_cast<std::chrono::seconds>(now - recentSends_.front()).count();
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": @"rate_limited_global_per_minute",
+                    @"retry_after_seconds": @(std::max<long long>(1, 60 - oldestElapsed)),
+                };
+                sendHttpResponse(clientFd, 429, "Too Many Requests", jsonDump(resp));
+                return;
+            }
+
+            std::string sendErr;
+            bool ok = false;
+            if (kind == "image") {
+                ok = WeChatBridge::shared().sendImageMessage(chatId, realPath, sendErr);
+            } else if (kind == "video") {
+                ok = WeChatBridge::shared().sendVideoMessage(chatId, realPath, realThumbPath, durationSec, sendErr);
+            } else {
+                ok = WeChatBridge::shared().sendFileMessage(chatId, realPath, displayFileName, sendErr);
+            }
+            if (!ok) {
+                NSDictionary* resp = @{@"ok": @(false), @"error": toNS(sendErr)};
+                sendHttpResponse(clientFd, 502, "Bad Gateway", jsonDump(resp));
+                return;
+            }
+
+            auto doneAt = std::chrono::steady_clock::now();
+            recentSends_.push_back(doneAt);
+            lastSendByChat_[chatId] = doneAt;
+
+            NSDictionary* resp = @{
+                @"ok": @(true),
+                @"dry_run": @(false),
+                @"sent": @(true),
+                @"kind": toNS(kind),
+                @"chat_id": toNS(chatId),
+                @"chat_display_name": toNS(displayName),
+                @"media_bytes": @(mediaBytes),
                 @"sent_at": @(static_cast<long long>(std::time(nullptr))),
             };
             sendHttpResponse(clientFd, 200, "OK", jsonDump(resp));

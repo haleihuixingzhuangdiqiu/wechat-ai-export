@@ -158,6 +158,23 @@ public:
                           uint32_t durationMs,
                           std::string& errOut);
 
+    // Send an image (type=3), video (type=43), or file attachment (type=49/subType=6)
+    // from a sandbox-readable file path via WeChat's official SendMsgData factories.
+    bool sendImageMessage(const std::string& chatId,
+                          const std::string& imagePath,
+                          std::string& errOut);
+
+    bool sendVideoMessage(const std::string& chatId,
+                          const std::string& videoPath,
+                          const std::string& thumbPath,
+                          uint32_t durationSec,
+                          std::string& errOut);
+
+    bool sendFileMessage(const std::string& chatId,
+                         const std::string& filePath,
+                         const std::string& fileName,
+                         std::string& errOut);
+
 private:
     WeChatBridge() = default;
 

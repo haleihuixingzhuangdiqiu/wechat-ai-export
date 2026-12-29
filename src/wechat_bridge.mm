@@ -1918,4 +1918,305 @@ bool WeChatBridge::sendVoiceMessage(const std::string& chatId,
     return dispatched && ok;
 }
 
+bool WeChatBridge::sendImageMessage(const std::string& chatId,
+                                    const std::string& imagePath,
+                                    std::string& errOut) {
+    errOut.clear();
+    {
+        std::lock_guard<std::recursive_mutex> lk(bridgeMutex_);
+        if (!status_.ready) {
+            errOut = "headless bridge not ready: " + status_.error;
+            return false;
+        }
+    }
+    struct stat st{};
+    if (chatId.empty() || imagePath.empty() || ::stat(imagePath.c_str(), &st) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 50LL * 1024 * 1024) {
+        errOut = "invalid image file or size (must be regular file 1B..50MB)";
+        return false;
+    }
+
+    bool ok = false;
+    bool dispatched = runOnBusinessThread([&]() {
+        SharedPtrRaw a, b, mc;
+        if (!getMessageCenter(a, b, mc)) {
+            errOut = "not_logged_in: WeChat account session is unavailable";
+            return;
+        }
+        SharedPtrRaw sendData{};
+        void* fnMake = reinterpret_cast<void*>(wechatBase_ + rva::kMakeImageSendMsgData);
+        WXHLCallSret0(&sendData, fnMake);
+        if (!sendData.ptr) {
+            releaseShared(mc);
+            releaseShared(b);
+            releaseShared(a);
+            errOut = "MakeImageSendMsgData returned null";
+            return;
+        }
+
+        using StrAssignInitFn = void* (*)(void*, const char*, size_t);
+        using StrDtorFn = void (*)(void*);
+        auto assignInit = reinterpret_cast<StrAssignInitFn>(wechatBase_ + rva::kStdStringAssignInit);
+        auto strDtor = reinterpret_cast<StrDtorFn>(wechatBase_ + rva::kStdStringDtor);
+        auto setWeChatStr = [&](uint8_t* fieldPtr, const std::string& val) {
+            strDtor(fieldPtr);
+            std::memset(fieldPtr, 0, 24);
+            assignInit(fieldPtr, val.data(), val.size());
+        };
+
+        auto* rawBase = reinterpret_cast<uint8_t*>(sendData.ptr);
+        uint32_t msgType = 3;
+        std::memcpy(rawBase + send_msg::kType, &msgType, sizeof(msgType));
+        setWeChatStr(rawBase + send_msg::kToUser, chatId);
+        setWeChatStr(rawBase + send_msg::kMediaPath, imagePath);
+
+        struct alignas(16) SendResultRaw {
+            uint32_t errType = 0;
+            uint32_t errCode = 0;
+            uint8_t  errMsgBuf[24]{};
+            SharedPtrRaw sentObj{};
+            uint8_t  pad[16]{};
+        } res{};
+        void* fnSend = reinterpret_cast<void*>(wechatBase_ + rva::kSendMessageSync);
+        WXHLCallSret2(mc.ptr, &sendData, &res, fnSend);
+
+        if (res.errType == 0 && res.errCode == 0) {
+            ok = true;
+        } else {
+            std::string nativeMsg;
+            safeReadLibcxxString(reinterpret_cast<uintptr_t>(res.errMsgBuf), nativeMsg, 1024);
+            errOut = "wechat_send_image_failed: type=" + std::to_string(res.errType) +
+                     " code=" + std::to_string(res.errCode) +
+                     (nativeMsg.empty() ? "" : (" msg=" + nativeMsg));
+        }
+
+        releaseShared(res.sentObj);
+        strDtor(res.errMsgBuf);
+        releaseShared(sendData);
+        releaseShared(mc);
+        releaseShared(b);
+        releaseShared(a);
+    }, 30000);
+
+    if (!dispatched && errOut.empty()) {
+        errOut = "business loop dispatch timed out";
+    }
+    return dispatched && ok;
+}
+
+bool WeChatBridge::sendVideoMessage(const std::string& chatId,
+                                    const std::string& videoPath,
+                                    const std::string& thumbPath,
+                                    uint32_t durationSec,
+                                    std::string& errOut) {
+    errOut.clear();
+    {
+        std::lock_guard<std::recursive_mutex> lk(bridgeMutex_);
+        if (!status_.ready) {
+            errOut = "headless bridge not ready: " + status_.error;
+            return false;
+        }
+    }
+    struct stat st{};
+    if (chatId.empty() || videoPath.empty() || ::stat(videoPath.c_str(), &st) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 200LL * 1024 * 1024) {
+        errOut = "invalid video file or size (must be regular file 1B..200MB)";
+        return false;
+    }
+    if (!thumbPath.empty()) {
+        struct stat tst{};
+        if (::stat(thumbPath.c_str(), &tst) != 0 || !S_ISREG(tst.st_mode) ||
+            tst.st_size <= 0 || tst.st_size > 10LL * 1024 * 1024) {
+            errOut = "invalid video thumbnail file";
+            return false;
+        }
+    }
+    if (durationSec < 1 || durationSec > 3600) {
+        errOut = "invalid duration_sec (must be 1..3600)";
+        return false;
+    }
+
+    std::string baseName = videoPath;
+    size_t slash = baseName.rfind('/');
+    if (slash != std::string::npos) baseName = baseName.substr(slash + 1);
+    uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+
+    bool ok = false;
+    bool dispatched = runOnBusinessThread([&]() {
+        SharedPtrRaw a, b, mc;
+        if (!getMessageCenter(a, b, mc)) {
+            errOut = "not_logged_in: WeChat account session is unavailable";
+            return;
+        }
+        SharedPtrRaw sendData{};
+        void* fnMake = reinterpret_cast<void*>(wechatBase_ + rva::kMakeVideoSendMsgData);
+        WXHLCallSret0(&sendData, fnMake);
+        if (!sendData.ptr) {
+            releaseShared(mc);
+            releaseShared(b);
+            releaseShared(a);
+            errOut = "MakeVideoSendMsgData returned null";
+            return;
+        }
+
+        using StrAssignInitFn = void* (*)(void*, const char*, size_t);
+        using StrDtorFn = void (*)(void*);
+        auto assignInit = reinterpret_cast<StrAssignInitFn>(wechatBase_ + rva::kStdStringAssignInit);
+        auto strDtor = reinterpret_cast<StrDtorFn>(wechatBase_ + rva::kStdStringDtor);
+        auto setWeChatStr = [&](uint8_t* fieldPtr, const std::string& val) {
+            strDtor(fieldPtr);
+            std::memset(fieldPtr, 0, 24);
+            assignInit(fieldPtr, val.data(), val.size());
+        };
+
+        auto* rawBase = reinterpret_cast<uint8_t*>(sendData.ptr);
+        uint32_t msgType = 43;
+        uint8_t rawFlag = 1;
+        std::memcpy(rawBase + send_msg::kType, &msgType, sizeof(msgType));
+        std::memcpy(rawBase + send_msg::kFileSize, &fileSize, sizeof(fileSize));
+        std::memcpy(rawBase + send_msg::kVideoRawFlag, &rawFlag, sizeof(rawFlag));
+        std::memcpy(rawBase + send_msg::kVideoDuration, &durationSec, sizeof(durationSec));
+        setWeChatStr(rawBase + send_msg::kToUser, chatId);
+        setWeChatStr(rawBase + send_msg::kMediaPath, videoPath);
+        setWeChatStr(rawBase + send_msg::kFileName, baseName);
+        if (!thumbPath.empty()) {
+            setWeChatStr(rawBase + send_msg::kVideoThumbPath, thumbPath);
+        }
+
+        struct alignas(16) SendResultRaw {
+            uint32_t errType = 0;
+            uint32_t errCode = 0;
+            uint8_t  errMsgBuf[24]{};
+            SharedPtrRaw sentObj{};
+            uint8_t  pad[16]{};
+        } res{};
+        void* fnSend = reinterpret_cast<void*>(wechatBase_ + rva::kSendMessageSync);
+        WXHLCallSret2(mc.ptr, &sendData, &res, fnSend);
+
+        if (res.errType == 0 && res.errCode == 0) {
+            ok = true;
+        } else {
+            std::string nativeMsg;
+            safeReadLibcxxString(reinterpret_cast<uintptr_t>(res.errMsgBuf), nativeMsg, 1024);
+            errOut = "wechat_send_video_failed: type=" + std::to_string(res.errType) +
+                     " code=" + std::to_string(res.errCode) +
+                     (nativeMsg.empty() ? "" : (" msg=" + nativeMsg));
+        }
+
+        releaseShared(res.sentObj);
+        strDtor(res.errMsgBuf);
+        releaseShared(sendData);
+        releaseShared(mc);
+        releaseShared(b);
+        releaseShared(a);
+    }, 60000);
+
+    if (!dispatched && errOut.empty()) {
+        errOut = "business loop dispatch timed out";
+    }
+    return dispatched && ok;
+}
+
+bool WeChatBridge::sendFileMessage(const std::string& chatId,
+                                   const std::string& filePath,
+                                   const std::string& fileName,
+                                   std::string& errOut) {
+    errOut.clear();
+    {
+        std::lock_guard<std::recursive_mutex> lk(bridgeMutex_);
+        if (!status_.ready) {
+            errOut = "headless bridge not ready: " + status_.error;
+            return false;
+        }
+    }
+    struct stat st{};
+    if (chatId.empty() || filePath.empty() || ::stat(filePath.c_str(), &st) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 200LL * 1024 * 1024) {
+        errOut = "invalid attachment file or size (must be regular file 1B..200MB)";
+        return false;
+    }
+    std::string displayName = fileName;
+    if (displayName.empty()) {
+        size_t slash = filePath.rfind('/');
+        displayName = (slash != std::string::npos) ? filePath.substr(slash + 1) : filePath;
+    }
+    if (displayName.empty() || displayName.size() > 255 ||
+        displayName.find('/') != std::string::npos || displayName.find('\0') != std::string::npos) {
+        errOut = "invalid display file name";
+        return false;
+    }
+    uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+
+    bool ok = false;
+    bool dispatched = runOnBusinessThread([&]() {
+        SharedPtrRaw a, b, mc;
+        if (!getMessageCenter(a, b, mc)) {
+            errOut = "not_logged_in: WeChat account session is unavailable";
+            return;
+        }
+        SharedPtrRaw sendData{};
+        void* fnMake = reinterpret_cast<void*>(wechatBase_ + rva::kMakeFileSendMsgData);
+        WXHLCallSret0(&sendData, fnMake);
+        if (!sendData.ptr) {
+            releaseShared(mc);
+            releaseShared(b);
+            releaseShared(a);
+            errOut = "MakeFileSendMsgData returned null";
+            return;
+        }
+
+        using StrAssignInitFn = void* (*)(void*, const char*, size_t);
+        using StrDtorFn = void (*)(void*);
+        auto assignInit = reinterpret_cast<StrAssignInitFn>(wechatBase_ + rva::kStdStringAssignInit);
+        auto strDtor = reinterpret_cast<StrDtorFn>(wechatBase_ + rva::kStdStringDtor);
+        auto setWeChatStr = [&](uint8_t* fieldPtr, const std::string& val) {
+            strDtor(fieldPtr);
+            std::memset(fieldPtr, 0, 24);
+            assignInit(fieldPtr, val.data(), val.size());
+        };
+
+        auto* rawBase = reinterpret_cast<uint8_t*>(sendData.ptr);
+        uint32_t msgType = 49;
+        uint32_t subType = 6;
+        std::memcpy(rawBase + send_msg::kType, &msgType, sizeof(msgType));
+        std::memcpy(rawBase + send_msg::kSubType, &subType, sizeof(subType));
+        std::memcpy(rawBase + send_msg::kFileSize, &fileSize, sizeof(fileSize));
+        setWeChatStr(rawBase + send_msg::kToUser, chatId);
+        setWeChatStr(rawBase + send_msg::kMediaPath, filePath);
+        setWeChatStr(rawBase + send_msg::kFileName, displayName);
+
+        struct alignas(16) SendResultRaw {
+            uint32_t errType = 0;
+            uint32_t errCode = 0;
+            uint8_t  errMsgBuf[24]{};
+            SharedPtrRaw sentObj{};
+            uint8_t  pad[16]{};
+        } res{};
+        void* fnSend = reinterpret_cast<void*>(wechatBase_ + rva::kSendMessageSync);
+        WXHLCallSret2(mc.ptr, &sendData, &res, fnSend);
+
+        if (res.errType == 0 && res.errCode == 0) {
+            ok = true;
+        } else {
+            std::string nativeMsg;
+            safeReadLibcxxString(reinterpret_cast<uintptr_t>(res.errMsgBuf), nativeMsg, 1024);
+            errOut = "wechat_send_file_failed: type=" + std::to_string(res.errType) +
+                     " code=" + std::to_string(res.errCode) +
+                     (nativeMsg.empty() ? "" : (" msg=" + nativeMsg));
+        }
+
+        releaseShared(res.sentObj);
+        strDtor(res.errMsgBuf);
+        releaseShared(sendData);
+        releaseShared(mc);
+        releaseShared(b);
+        releaseShared(a);
+    }, 60000);
+
+    if (!dispatched && errOut.empty()) {
+        errOut = "business loop dispatch timed out";
+    }
+    return dispatched && ok;
+}
+
 } // namespace wxheadless

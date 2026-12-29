@@ -27,6 +27,7 @@ public:
     uint16_t port() const { return port_; }
     std::string stateFilePath() const { return stateFilePath_; }
     std::string sendPolicyPath() const { return sendPolicyPath_; }
+    std::string uploadDir() const { return uploadDir_; }
 
 private:
     struct SendPolicy {
@@ -50,6 +51,7 @@ private:
     std::string token_;
     std::string stateFilePath_;
     std::string sendPolicyPath_;
+    std::string uploadDir_;
     std::atomic<bool> running_{false};
     std::atomic<bool> shuttingDown_{false};
     std::thread acceptThread_;
