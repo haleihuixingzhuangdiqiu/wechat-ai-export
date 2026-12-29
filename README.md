@@ -139,6 +139,14 @@ wxexport export --chat "群名" --last 100 --no-asr -o ~/Downloads/no_asr.zip   
 wxexport export --chat "群名" --last 100 --no-download -o ~/Downloads/local.zip    # 仅导出本地已缓存媒体，不触发联网补拉
 wxexport export --chat "群名" --last 100 --asr-locale en-US -o ~/Downloads/en.zip  # 指定离线转文字语言（默认 zh-CN）
 wxexport export --chat "群名" --last 50 -o ~/Downloads/chat.zip --json             # 输出结构化 JSON 供脚本/Agent 消费
+
+# 可选：后台无头发送纯文本消息（默认关闭，强制精确 chat_id 白名单 + 限流）
+wxexport allowlist status                                                          # 查看开关、白名单与限流策略
+wxexport allowlist add filehelper                                                  # 仅加入精确 chat_id（严禁模糊群名）
+wxexport allowlist enable                                                          # 显式开启发送总开关
+wxexport send --chat-id filehelper --text "测试" --dry-run                         # 预检白名单/登录态，不真发
+wxexport send --chat-id filehelper --text "你好，来自无头微信"                      # 向白名单精确会话发送纯文本
+wxexport allowlist disable                                                         # 一键恢复严格只读
 ```
 
 > **提示**：当多个会话命中同一个 `--chat` 关键字时，工具会返回候选列表并提示改用唯一的 `--chat-id`，不会误导导出错误会话。
