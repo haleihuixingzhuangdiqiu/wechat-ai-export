@@ -1,3 +1,8 @@
-*.dmg
-*.app/
+build/
+dist/
 .DS_Store
+*.o
+*.dylib.dSYM/
+*.zip
+__pycache__/
+*.pyc

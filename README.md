@@ -1,39 +1,230 @@
-# 微信 AI 导出：私有预构建恢复包
+# wechat-ai-export
 
-此仓库用于保存本人已修改的微信 **4.1.13（269602）** 的固定版本说明；完整预构建 App 以 **79 个有序分片**存放在私有 GitHub Release；脚本自动还原为原始 DMG，不放入 Git 历史。仅支持 **Apple Silicon（arm64）、macOS 26+**。`release.json` 和 `SHA256SUMS` 记录最终包的大小、SHA-256、构建 source ID 及组件身份；未生成有效哈希的准备清单不能用于下载恢复。
+> macOS 微信（Apple Silicon / **4.2.1.99 build 270691**）一体化 AI 导出与无头读取工具：
+> **一套安装，同时拥有「聊天窗口多选导出 AI ZIP」+「后台无头 CLI 静默获取消息与导出 AI ZIP」**。
 
-## 快速恢复
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(arm64)-black)](#适用环境)
+[![WeChat](https://img.shields.io/badge/WeChat-4.2.1.99%20(270691)-07C160)](#适用环境)
+[![Mode](https://img.shields.io/badge/Mode-Read--Only%20Local%20IPC-blue)](#安全与只读边界)
+[![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-推荐使用已安装的 **GitHub CLI（gh）**，先用有权访问本私有仓库的账号完成 `gh auth login`。在想保存这个小仓库的目录中执行：
+---
 
-```bash
-gh repo clone haleihuixingzhuangdiqiu/wechat-ai-export wechat-ai-export && bash ./wechat-ai-export/download.command
+## 核心能力一览
+
+| 能力模式 | 使用方式 | 适用场景 | 核心特性 |
+| :--- | :--- | :--- | :--- |
+| **1. 窗口多选导出 AI ZIP** | 在微信聊天窗口多选消息，点击底部工具栏「**AI 导出**」 | 人工精选若干条消息打包喂给 AI | 实时预览、原图/WXGF 解码、语音/视频离线转文字、一键生成 AI 友好 ZIP |
+| **2. 无头后台导出与读取（CLI）** | 微信最小化/隐藏在后台，终端或 AI Agent 直接调用 `wxexport` | 定时日报/周报、群聊总结、大批量历史归档、接入 Claude/Codex/Antigravity 等 AI Agent | **不弹窗、不抢焦点、无需打开会话、不受 UI 多选条数上限**，毫秒级导出；严格只读 |
+
+### 导出内容：源文件 + 转文字 + 全量溯源（专为分析与溯源设计）
+
+- **图片**：自动调用微信官方逻辑文件接口（`0x40bd384`）透明解密微信 4.2 加密存储（`V2 .dat`）为标准明文 JPG/PNG/GIF/WEBP；若是微信专有 WXGF 格式，**同时保留原始 `.wxgf` 与解码后的 `.png`/`.jpg`**。
+- **语音**：自动保留原始 `.silk`（或 `.opus`）+ 解码为标准 16kHz 可播放 `.wav` + **macOS 原生离线语音转文字**（`SpeechAnalyzer` / `SFSpeechRecognizer`，全程离线不上云）。
+- **视频**：保留原始 `.mp4` + 自动提取音轨并离线转文字。
+- **文件附件**：保留原始文件与原文件名（支持自动解密加密存储）。
+- **完整溯源元数据**：每条消息带 `svr_id`、`local_id`、`sort_seq`、`sender_id`、`sender_name`、引用关系 `quote.refer_svr_id` 与 `raw_content`；`manifest.json` 记录 ZIP 内每个文件的 SHA-256 校验值及不可用附件清单。
+
+---
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    CLI["终端 / AI Agent\nwxexport CLI (Python 3)"] -->|"127.0.0.1 随机端口\n256-bit Bearer Token"| IPC["WXHeadlessExport.dylib\n只读 HTTP IPC 服务"]
+    IPC -->|"BusinessLoop 线程派发"| WC["WeChat 4.2.1.99\nwechat.dylib + MultiMediaDyn"]
+    WC -->|"BuildCompleteMessageWrapper\n0x40bd384 透明解密 / WXGF"| EXP["媒体处理 + 离线 ASR\nSILK→WAV / Apple Speech"]
+    EXP -->|"沙盒临时区流式打包\nSHA-256 校验后自动清理"| ZIP["标准溯源 AI ZIP\nmanifest + md/json/jsonl + attachments"]
+    UI["微信聊天窗口多选工具栏"] -->|"WXSelectionProbe + WXAIUI"| ZIP2["交互式多选 AI ZIP"]
 ```
 
-若本地已有同名目录，请在这份仓库目录运行 `bash ./download.command`，不要覆盖已有目录。
+---
 
-1. 自行**正常退出微信**后运行脚本；脚本检测到微信正在运行会停止，不会替你退出。
-2. 脚本从固定 Release `v4.1.13-ai.20261027` 下载 79 个分片，每批最多 4 个。逐片核验大小和 SHA-256，再按清单顺序自动合并为 `WeChat-AI-4.1.13-arm64-macOS26.dmg`；合并后再次核验完整 DMG 大小和 SHA-256、验证镜像，再只读挂载并打开安装窗口。**不需要手动下载或合并分片**；Release 中的分片只是存储方式，没有单独的整包 DMG 下载项。
-3. 把镜像里的 `WeChat.app` 手动拖到 `Applications`。脚本不会自动覆盖、安装或启动微信；成功后保留这次下载供使用，失败时等待自己的下载任务结束再清理本次目录，不覆盖以前的下载。
-4. 使用后在 Finder 推出镜像，按 macOS 的正常安全确认流程首次打开。此修改版保留现有签名，没有新增 Apple 公证，不承诺新机器免安全提示。不要关闭 Gatekeeper/SIP、移除隔离标记或重新签名来跳过检查。
+## 适用环境
 
-也可登录 GitHub，在仓库页面选择 **Code → Download ZIP**，解压后在该目录运行 `bash ./download.command`。这只取得说明、脚本和固定清单，**Code ZIP 不包含 App/全部分片**；脚本仍需本机的 `gh` 及其私有仓库授权。不要在网页逐个下载 79 个文件。
+- **系统**：macOS（Apple Silicon `arm64`，建议 macOS 15+；macOS 26 可直接启用新版 `SpeechAnalyzer` 离线转文字，旧版自动回退 `SFSpeechRecognizer`）
+- **微信版本**：macOS 微信 **4.2.1.99（Build `270691`，arm64）**
+  - 核对本机微信版本与二进制 UUID：
+    ```bash
+    /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" /Applications/WeChat.app/Contents/Info.plist
+    dwarfdump --uuid /Applications/WeChat.app/Contents/Frameworks/wechat.dylib
+    ```
+  - 预期输出版本为 `4.2.1` / `270691`，`wechat.dylib` 的 `arm64` UUID 为 `79E0571F-ED41-4320-8A27-C9B8436147C3`（或同构变体 `4C4C4409-5555-3144-A187-FD6B93754F19`）；启动时还会额外核验 28 处指令指纹确保安全。
+- **编译工具**：Xcode Command Line Tools（若未安装请先运行 `xcode-select --install`）与系统自带 `python3`。
 
-固定清单同时保留每片和完整 DMG 的哈希。缺少 CLI/私有权限、分片缺失、大小或哈希不符时停止；不会静默改用其他版本或尝试不存在的整包下载。实际还原的 DMG 字节与此前核验的整包一致，传输拆分不重新打包或签名 App。
+---
 
-## 包含什么
+## 快速开始（3 分钟直接跑通）
 
-- 现有 iShot 截图/窗口权限相关修复。
-- AI 导出：文本、图片、语音、视频、引用回复和顺序保留；当前多选上限为 **4096**。
-- App 内的完整已审查 WXGF provider 与 facade 均保留；无需重新编译。插件仍只使用微信已加载且 UUID/代码校验匹配的模块；打包本身不证明全新机器上该模块一定已加载。
-- 语音识别首次使用可能需要 macOS 下载系统语音模型。**不承诺全新 Mac 完全离线可用**，也不附带当前用户的系统语音缓存。
+### 第 1 步：克隆仓库
 
-已有实际归档样本覆盖文本、图像、视频、语音及引用回复；这只代表已核验样本，不是对所有媒体、识别准确率或所有系统版本的保证。微信自动更新或重新安装官方版本可能覆盖这些修改。本版本当前只验证 Apple Silicon/macOS 26 环境。
+```bash
+git clone https://github.com/haleihuixingzhuangdiqiu/wechat-ai-export.git
+cd wechat-ai-export
+```
 
-## 数据、登录和权限
+### 第 2 步：退出微信并一键安装
 
-包仅含 App 程序及许可说明；暂存副本排除 `Contents/_MASReceipt` 账号/设备收据。**不包含聊天数据库、账号登录态、AI 导出的聊天数据集、私钥、签名身份或用户语音模型缓存**。现有 Mac 的用户数据与 App 程序分开保存；手动替换 App 不是删除用户数据，但仍应自行保留正常备份。新 Mac/其他账号必须按微信正常流程登录，不保证免登录。
+先彻底退出微信（`Cmd + Q`），再执行：
 
-仓库和 Release 必须保持 **PRIVATE**。如需给他人使用，应由所有者另行明确授予指定协作者访问权限；当前未开放公共访问，不提供匿名镜像，也不授予额外人员权限。协作者同时须有权使用该软件。
+```bash
+# 完整安装：窗口多选导出 AI ZIP + 无头后台导出 CLI（推荐）
+bash scripts/install.sh
+```
 
-微信及其内含组件的版权、商标和许可属于各自权利人，不因本仓库而改成 MIT 或其他开源许可。保留 App 内的 `Contents/Resources/WXAIExport-LICENSE.txt` 及其他第三方许可；此私有归档不重新授权腾讯程序。公开签名证书可能随既有签名保留，私钥不随包分发。
+脚本会自动完成以下全部流程（无需手动改任何路径或签名）：
+1. 检查本机环境与 `/Applications/WeChat.app` 版本及 `wechat.dylib` UUID；
+2. 从源码编译 `WXHeadlessExport.dylib`（ARM64 汇编跳板 + ObjC++ 核心 + Swift 离线语音转文字）；
+3. **自动备份原版微信**到 `~/WeChat-ai-export-backup/WeChat-4.2.1.99-original.app`（已有备份则保持不动）；
+4. 注入多选插件（`WXSelectionProbe.dylib` + `WXAIUI.dylib`）与无头插件（`WXHeadlessExport.dylib`），保留微信所有内置子 Bundle 原签名，动态提取并清理 entitlements 后执行 ad-hoc 重签与 `codesign --verify --strict` 严格验签；
+5. 原子替换 `/Applications/WeChat.app`，并将命令行工具软链至 `~/.local/bin/wxexport`。
+
+> **可选模式**：
+> - **仅预构建测试，不触碰 `/Applications/WeChat.app`**：`bash scripts/install.sh --stage-only`（产物在 `dist/WeChat-ai-export.app`）
+> - **仅安装纯开源无头模块（不含预编译多选 UI）**：`bash scripts/install.sh --headless-only`
+
+### 第 3 步：启动微信并验证
+
+确保 `~/.local/bin` 在 `PATH` 中（可将下一行写入 `~/.zshrc`）：
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+打开微信并完成登录（之后可随时 `Cmd + H` 隐藏到后台）：
+
+```bash
+open -a /Applications/WeChat.app
+```
+
+验证安装成功：
+
+```bash
+# 1. 检查无头后台服务状态（logged_in: true 且 28 项指纹校验全绿即就绪）
+wxexport status
+
+# 2. 列出最近 20 个活跃会话
+wxexport sessions -n 20
+
+# 3. 后台静默导出某个群/好友最近 50 条消息（含原图解密 + 语音/视频转文字）
+wxexport export --chat "群名或好友名" --last 50 -o ~/Downloads/chat.zip
+```
+
+同时，在任意微信聊天窗口内多选消息，底部工具栏即可直接使用「**AI 导出**」按钮。
+
+---
+
+## `wxexport` 命令行速查
+
+```bash
+# 查看服务、微信版本、解码器与登录状态
+wxexport status
+wxexport status --json
+
+# 列出/搜索会话
+wxexport sessions -n 30                       # 按最近消息时间倒序列出前 30 个会话
+wxexport sessions -q "项目群" -n 20            # 按名称/ID 模糊搜索
+wxexport sessions -n 100 --fast               # 极速列出（跳过最后一条消息预览）
+wxexport sessions --include-system            # 包含公众号/系统会话
+
+# 导出聊天记录为溯源 AI ZIP
+wxexport export --chat "群名" --last 200 -o ~/Downloads/chat.zip
+wxexport export --chat-id "123456@chatroom" --since "2026-12-29 12:00:00" -o ~/Downloads/afternoon.zip
+wxexport export --chat "好友名" --since "2026-12-01" --until "2026-12-29" -o ~/Downloads/dec.zip
+wxexport export --chat "群名" --since 7d -o ~/Downloads/week.zip
+
+# 高级选项
+wxexport export --chat "群名" --last 500 --no-media -o ~/Downloads/text_only.zip   # 纯文本极速导出（约 0.05 秒）
+wxexport export --chat "群名" --last 100 --no-asr -o ~/Downloads/no_asr.zip        # 保留媒体源文件但跳过语音/视频转文字
+wxexport export --chat "群名" --last 100 --no-download -o ~/Downloads/local.zip    # 仅导出本地已缓存媒体，不触发联网补拉
+wxexport export --chat "群名" --last 100 --asr-locale en-US -o ~/Downloads/en.zip  # 指定离线转文字语言（默认 zh-CN）
+wxexport export --chat "群名" --last 50 -o ~/Downloads/chat.zip --json             # 输出结构化 JSON 供脚本/Agent 消费
+```
+
+> **提示**：当多个会话命中同一个 `--chat` 关键字时，工具会返回候选列表并提示改用唯一的 `--chat-id`，不会误导导出错误会话。
+
+---
+
+## 导出 ZIP 目录结构
+
+```text
+chat.zip
+├── manifest.json            # 全局元数据、所有文件 SHA-256 校验清单、unavailable_attachments 缺失说明
+├── messages.md              # 面向大模型与人类直接阅读的 Markdown（含时间、发送人、ID、引用与转文字）
+├── messages.json            # 完整结构化 JSON（便于程序分析）
+├── messages.jsonl           # 逐条 JSON Lines（便于流式处理与检索）
+└── attachments/
+    ├── images/
+    │   ├── 00007_svr....jpg          # 已透明解密的标准原图
+    │   ├── 00009_svr....wxgf         # WXGF 原文件（若原图是 WXGF）
+    │   └── 00009_svr....png          # WXGF 解码后的可看标准图
+    ├── voice/
+    │   ├── 00003_svr....silk         # 原始 SILK v3（或 OPUS）语音文件
+    │   └── 00003_svr....wav          # 解码后的标准 16kHz PCM WAV（同时在 JSON/MD 中附带离线转文字）
+    ├── video/
+    │   └── 00005_svr....mp4          # 原始 MP4 视频（音轨离线转文字写入对应消息记录）
+    └── files/
+        └── 00012_svr..._report.pdf   # 原始文件附件与原文件名
+```
+
+---
+
+## 仓库目录结构
+
+```text
+├── src/                        # WXHeadlessExport.dylib 完整开源源码
+│   ├── entry.mm                # 主进程检测、延迟初始化与安全退出析构
+│   ├── offsets_42199.hpp       # 4.2.1.99 UUID、RVA 与 28 项 16 字节指令指纹 Guard
+│   ├── native_trampolines.s    # ARM64 x8 sret ABI 汇编跳板
+│   ├── wechat_bridge.hpp/.mm   # BusinessLoop 线程派发、会话/消息查询、MessageWrap 构造、V2 解密、WXGF/SILK 解码
+│   ├── speech_swift.swift      # macOS 26 SpeechAnalyzer / SFSpeechRecognizer 离线转文字
+│   ├── exporter.hpp/.mm        # 溯源导出编排、音轨提取与 1MB 流式 SHA-256
+│   ├── zip_writer.hpp/.mm      # 零依赖 zlib ZIP64 打包器（含防路径穿越消毒）
+│   └── ipc_server.hpp/.mm      # 仅限 127.0.0.1 的 Bearer Token 只读 HTTP IPC
+├── cli/wxexport                # 零外部依赖 Python 3 CLI（内置绕过系统代理与强制 SHA-256 校验）
+├── prebuilt/4.2.1.99/          # 4.2.1.99 聊天窗口多选导出 UI 插件（WXSelectionProbe + WXAIUI）
+├── scripts/
+│   ├── install.sh              # 一键环境检查、编译、备份、注入、验签与安装
+│   ├── rollback.sh             # 一键还原原版微信
+│   ├── build_dylib.sh          # 单独编译无头动态库
+│   └── build_app.py            # 通用注入与签名脚本（支持原版微信与 --headless-only）
+└── legacy/4.1.13/              # 历史 4.1.13 归档说明
+```
+
+---
+
+## 安全与只读边界
+
+1. **严格只读**：无头模块仅暴露 `GET /v1/status`、`GET /v1/sessions`、`POST /v1/export`、`POST /v1/cleanup`，不调用任何发消息、删消息、改联系人或网络外发接口。
+2. **本机最小暴露**：IPC 仅绑定 `127.0.0.1` 随机临时端口，鉴权使用每次启动随机生成的 256-bit CSPRNG Bearer Token，状态文件以 `0600` 权限保存在微信沙盒容器目录内，微信退出时自动清理。
+3. **版本防崩保护**：启动时校验 `wechat.dylib` UUID 与 28 处入口 16 字节指令指纹；任意一项不匹配则自动静默停用无头模块，绝不拖崩微信。
+4. **临时禁用**：无需卸载，启动微信时设置环境变量 `WXHEADLESS_DISABLE=1` 即可跳过加载无头模块。
+
+---
+
+## 卸载与一键回滚
+
+先彻底退出微信（`Cmd + Q`），再执行：
+
+```bash
+bash scripts/rollback.sh
+```
+
+即可从 `~/WeChat-ai-export-backup/WeChat-4.2.1.99-original.app` 无损恢复原版微信。
+
+---
+
+## 常见问题
+
+- **提示微信版本或 UUID 不匹配**：本项目的底层 RVA 绑定 macOS 微信 **4.2.1.99 (build 270691, arm64)**。若微信已自动升级到更新版本，可先回退到 4.2.1.99，或在 `src/offsets_42199.hpp` 中更新目标版本的 UUID、RVA 与 16 字节指纹后重新运行 `bash scripts/install.sh`。
+- **重签后首次打开提示重新登录或需重新授权隐私权限**：因使用本机 ad-hoc 签名替换了腾讯原签名，首次启动可能需要手机扫码/确认登录一次，以及在「系统设置 → 隐私与安全性」重新勾选麦克风/录屏/文件权限，属正常现象。
+- **语音转文字未产出文字**：
+  - 首次运行离线转文字时，macOS 可能会在后台自动下载中文离线语音资产（约几百 MB，只需一次）；
+  - 微信最新手机端发送的少量 `#!OPUS_RAW_V1` 格式语音目前会完整保留原始 `.opus` 文件并在清单中标注，经典 `#!SILK_V3` 语音会自动解码为 `.wav` 并完成离线转文字。
+- **开启了系统代理导致 CLI 连不上 `127.0.0.1`**：`cli/wxexport` 已内置 `ProxyHandler({})` 自动绕过全部系统代理，无需关闭代理软件。
+
+---
+
+## 免责声明
+
+本项目仅供个人对自己合法拥有的本地微信聊天数据进行备份、整理、个人知识管理与技术学习研究使用。请严格遵守相关法律法规及平台服务条款，切勿用于侵犯他人隐私或任何未授权的数据采集用途。
