@@ -146,6 +146,18 @@ wxexport allowlist add filehelper                                               
 wxexport allowlist enable                                                          # 显式开启发送总开关
 wxexport send --chat-id filehelper --text "测试" --dry-run                         # 预检白名单/登录态，不真发
 wxexport send --chat-id filehelper --text "你好，来自无头微信"                      # 向白名单精确会话发送纯文本
+
+# 可选：后台无头发送原生绿色语音条（type=34 SILK_V3，支持本机 Apple Silicon 离线声音克隆）
+# 1) 一次性准备本机离线克隆环境（需 ffmpeg + uv）：
+#    uv venv --python 3.11 ~/.local/share/wxexport-tts-venv
+#    uv pip install --python ~/.local/share/wxexport-tts-venv/bin/python mlx-audio pilk soundfile
+# 2) 配置你自己的 10~15 秒参考干声（保存在 ~/.config/wxexport/voice_profile/，0600 仅本机）：
+wxexport voice-profile set --audio ~/Downloads/my_voice.wav --text "参考录音的对应台词"
+wxexport voice-profile status                                                      # 检查声纹配置与环境
+wxexport send-voice --chat-id filehelper --text "你好，这是本地克隆的语音" --dry-run # 仅合成+预检，不真发
+wxexport send-voice --chat-id filehelper --text "你好，这是本地克隆的语音"          # 本机克隆并发送微信原生绿色语音条
+wxexport send-voice --chat-id filehelper --audio ~/Downloads/clip.wav              # 也可直接将任意音频转码为语音条发出
+
 wxexport allowlist disable                                                         # 一键恢复严格只读
 ```
 
@@ -203,9 +215,9 @@ chat.zip
 
 ## 安全与只读边界
 
-1. **严格只读**：无头模块仅暴露 `GET /v1/status`、`GET /v1/sessions`、`POST /v1/export`、`POST /v1/cleanup`，不调用任何发消息、删消息、改联系人或网络外发接口。
+1. **默认严格只读（发送能力显式 opt-in）**：公开主分支 `main` 保持严格只读；本分支新增的 `POST /v1/send`（纯文本）与 `POST /v1/send-voice`（原生 SILK_V3 语音条）默认关闭，强制精确 `chat_id` 白名单（拒绝模糊群名）、单会话冷却与全局滑动窗口限流、`dry_run` 预检。本机声音克隆完全离线运行，声纹参考音频默认存于 `~/.config/wxexport/voice_profile/`（`0600`），不上传第三方服务。
 2. **本机最小暴露**：IPC 仅绑定 `127.0.0.1` 随机临时端口，鉴权使用每次启动随机生成的 256-bit CSPRNG Bearer Token，状态文件以 `0600` 权限保存在微信沙盒容器目录内，微信退出时自动清理。
-3. **版本防崩保护**：启动时校验 `wechat.dylib` UUID 与 28 处入口 16 字节指令指纹；任意一项不匹配则自动静默停用无头模块，绝不拖崩微信。
+3. **版本防崩保护**：启动时校验 `wechat.dylib` UUID 与 32 处入口 16 字节指令指纹；任意一项不匹配则自动静默停用无头模块，绝不拖崩微信。
 4. **临时禁用**：无需卸载，启动微信时设置环境变量 `WXHEADLESS_DISABLE=1` 即可跳过加载无头模块。
 
 ---
