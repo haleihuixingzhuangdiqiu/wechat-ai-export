@@ -143,6 +143,13 @@ public:
 
     std::string resolveDisplayName(const std::string& username);
 
+    // Send a plain UTF-8 text message to an exact chat_id via WeChat's native
+    // BusinessLoop MessageCenter::SendMessage (0x29e75d0). Caller MUST enforce
+    // opt-in allowlist & rate limits before invoking.
+    bool sendTextMessage(const std::string& chatId,
+                         const std::string& text,
+                         std::string& errOut);
+
 private:
     WeChatBridge() = default;
 

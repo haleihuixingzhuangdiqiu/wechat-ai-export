@@ -143,6 +143,7 @@ def cmd_status(args):
     print(f"核心校验: {'通过' if resp.get('wechat_guards_ok') else '失败'}")
     print(f"WXGF解码: {'可用' if resp.get('wxgf_decoder_ready') else '待触发/不可用'}")
     print(f"SILK解码: {'可用' if resp.get('silk_decoder_ready') else '不可用'}")
+    print(f"消息发送: {'已开启' if resp.get('send_enabled') else '默认关闭'} (白名单 {resp.get('send_allowlist_count', 0)} 个会话)")
     if resp.get("error"):
         print(f"错误信息: {resp['error']}")
     return 0 if resp.get("ok") and resp.get("ready") else 1
@@ -264,6 +265,131 @@ def cmd_export(args):
     return 0
 
 
+def default_policy_path() -> Path:
+    return Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/WXHeadlessExport/send_allowlist.json"
+
+
+def load_policy_file(path: Path) -> dict:
+    pol = {"enabled": False, "allowlist": [], "min_interval_seconds": 3, "max_per_minute": 10}
+    if path.is_file():
+        try:
+            d = json.loads(path.read_text("utf-8"))
+            if isinstance(d, dict):
+                if isinstance(d.get("enabled"), bool):
+                    pol["enabled"] = d["enabled"]
+                if isinstance(d.get("allowlist"), list):
+                    pol["allowlist"] = [str(x) for x in d["allowlist"] if isinstance(x, str) and x.strip()]
+                if isinstance(d.get("min_interval_seconds"), int) and not isinstance(d.get("min_interval_seconds"), bool):
+                    pol["min_interval_seconds"] = max(1, min(60, d["min_interval_seconds"]))
+                if isinstance(d.get("max_per_minute"), int) and not isinstance(d.get("max_per_minute"), bool):
+                    pol["max_per_minute"] = max(1, min(20, d["max_per_minute"]))
+        except Exception:
+            pass
+    return pol
+
+
+def save_policy_file(path: Path, pol: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, (json.dumps(pol, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def cmd_allowlist(args):
+    path = default_policy_path()
+    pol = load_policy_file(path)
+
+    if args.action == "status":
+        if args.json:
+            print(json.dumps({**pol, "policy_file": str(path)}, ensure_ascii=False, indent=2))
+        else:
+            print(f"发送总开关: {'已开启' if pol['enabled'] else '默认关闭'}")
+            print(f"限流策略  : 单会话间隔 {pol['min_interval_seconds']}s | 全局 {pol['max_per_minute']} 条/分钟")
+            print(f"配置文件  : {path}")
+            print(f"白名单 ({len(pol['allowlist'])} 个精确 chat_id):")
+            for cid in pol["allowlist"]:
+                print(f"  - {cid}")
+        return 0
+
+    if args.action == "enable":
+        pol["enabled"] = True
+        save_policy_file(path, pol)
+        print(f"已开启本地无头文本发送（当前白名单 {len(pol['allowlist'])} 个会话）。")
+        return 0
+
+    if args.action == "disable":
+        pol["enabled"] = False
+        save_policy_file(path, pol)
+        print("已关闭本地无头文本发送（恢复严格只读）。")
+        return 0
+
+    if args.action == "add":
+        cid = (args.chat_id or "").strip()
+        if not cid or len(cid) > 128 or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in cid):
+            print("错误：请提供合法的精确 chat_id（如 filehelper 或 123456@chatroom）。", file=sys.stderr)
+            return 2
+        if cid not in pol["allowlist"]:
+            pol["allowlist"].append(cid)
+            save_policy_file(path, pol)
+            print(f"已将精确会话 ID 加入发送白名单：{cid}")
+        else:
+            print(f"会话 ID 已在白名单中：{cid}")
+        return 0
+
+    if args.action == "remove":
+        cid = (args.chat_id or "").strip()
+        if cid in pol["allowlist"]:
+            pol["allowlist"] = [x for x in pol["allowlist"] if x != cid]
+            save_policy_file(path, pol)
+            print(f"已从发送白名单移除：{cid}")
+        else:
+            print(f"会话 ID 不在白名单中：{cid}")
+        return 0
+
+    return 2
+
+
+def cmd_send(args):
+    text = args.text
+    if args.text_file:
+        text = Path(args.text_file).expanduser().read_text("utf-8")
+    elif args.stdin:
+        text = sys.stdin.read()
+
+    if not text:
+        print("错误：必须通过 --text、--text-file 或 --stdin 提供非空文本内容。", file=sys.stderr)
+        return 2
+
+    state, _ = load_server_state()
+    payload = {
+        "chat_id": args.chat_id,
+        "text": text,
+        "dry_run": bool(args.dry_run),
+    }
+    code, resp = api_request(state, "POST", "/v1/send", body=payload, timeout=30)
+    if args.json:
+        print(json.dumps(resp, ensure_ascii=False, indent=2))
+        return 0 if resp.get("ok") else 1
+
+    if not resp.get("ok"):
+        print(f"发送被拒绝/失败 (HTTP {code}): {resp.get('error')}", file=sys.stderr)
+        if resp.get("error") == "send_disabled":
+            print("提示：无头发送默认关闭。如需开启，请先运行 `wxexport allowlist add filehelper && wxexport allowlist enable`。", file=sys.stderr)
+        elif resp.get("error") == "chat_not_in_allowlist":
+            print(f"提示：会话 `{args.chat_id}` 不在白名单中。如需授权，请运行 `wxexport allowlist add {args.chat_id}`。", file=sys.stderr)
+        return 1
+
+    if resp.get("dry_run"):
+        print(f"[DRY-RUN 预检通过，未实际发送] 目标：{resp.get('chat_display_name')} ({resp.get('chat_id')}) | 文本 {resp.get('text_bytes')} 字节")
+    else:
+        print(f"发送成功：{resp.get('chat_display_name')} ({resp.get('chat_id')}) | {resp.get('text_bytes')} 字节")
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(prog="wxexport", description="微信后台静默 AI 导出命令行工具（支持源文件+转文字+完整溯源）")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -297,6 +423,21 @@ def main():
     p_ex.add_argument("--timeout", type=int, default=1800, help="整次导出超时秒数（默认 1800）")
     p_ex.add_argument("--json", action="store_true", help="输出 JSON 格式结果")
     p_ex.set_defaults(func=cmd_export)
+
+    p_al = sub.add_parser("allowlist", help="管理无头文本发送白名单（默认关闭，仅精确 chat_id）")
+    p_al.add_argument("action", choices=["status", "enable", "disable", "add", "remove"], help="操作类型")
+    p_al.add_argument("chat_id", nargs="?", help="add/remove 时指定的精确 chat_id（如 filehelper）")
+    p_al.add_argument("--json", action="store_true", help="输出 JSON 格式（仅 status）")
+    p_al.set_defaults(func=cmd_allowlist)
+
+    p_sd = sub.add_parser("send", help="向白名单内精确 chat_id 后台静默发送纯文本消息（默认关闭）")
+    p_sd.add_argument("--chat-id", required=True, help="目标精确会话 ID（严禁模糊群名；须先加入 allowlist）")
+    p_sd.add_argument("--text", help="要发送的纯文本内容（≤ 4000 字节）")
+    p_sd.add_argument("--text-file", help="从本地 UTF-8 文件读取文本内容")
+    p_sd.add_argument("--stdin", action="store_true", help="从标准输入读取文本内容")
+    p_sd.add_argument("--dry-run", action="store_true", help="仅预检白名单/登录态/显示名，不实际发出")
+    p_sd.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_sd.set_defaults(func=cmd_send)
 
     args = p.parse_args()
     try:

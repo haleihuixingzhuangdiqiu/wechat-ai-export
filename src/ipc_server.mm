@@ -86,6 +86,17 @@ NSString* toNS(const std::string& s) {
     return [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding] ?: @"";
 }
 
+// Convert NSString to std::string preserving any embedded NUL bytes (\u0000) so downstream
+// NUL and control-character checks cannot be bypassed by C-string truncation.
+bool nsStringToStdStringStrict(NSString* s, std::string& out) {
+    out.clear();
+    if (![s isKindOfClass:[NSString class]]) return false;
+    NSData* d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    if (!d) return false;
+    out.assign(reinterpret_cast<const char*>(d.bytes), d.length);
+    return true;
+}
+
 std::string jsonDump(id obj) {
     NSError* err = nil;
     NSData* d = [NSJSONSerialization dataWithJSONObject:obj options:NSJSONWritingSortedKeys error:&err];
@@ -248,6 +259,8 @@ bool IpcServer::start() {
                                                         error:nil];
         NSString* statePath = [dir stringByAppendingPathComponent:@"server.json"];
         stateFilePath_ = std::string(statePath.fileSystemRepresentation);
+        NSString* policyPath = [dir stringByAppendingPathComponent:@"send_allowlist.json"];
+        sendPolicyPath_ = std::string(policyPath.fileSystemRepresentation);
     }
 
     writeStateFile();
@@ -319,6 +332,69 @@ bool IpcServer::verifyBearerToken(const std::string& authHeader) const {
     return constantTimeEquals(authHeader.substr(kPrefix.size()), token_);
 }
 
+IpcServer::SendPolicy IpcServer::loadSendPolicy() const {
+    SendPolicy pol;
+    if (sendPolicyPath_.empty()) return pol;
+
+    int fd = ::open(sendPolicyPath_.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return pol;
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 65536) {
+        ::close(fd);
+        return pol;
+    }
+
+    std::string raw(static_cast<size_t>(st.st_size), '\0');
+    size_t got = 0;
+    while (got < raw.size()) {
+        ssize_t n = ::read(fd, &raw[got], raw.size() - got);
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    raw.resize(got);
+
+    @autoreleasepool {
+        NSData* d = [NSData dataWithBytes:raw.data() length:raw.size()];
+        id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        if (![parsed isKindOfClass:[NSDictionary class]]) return pol;
+        NSDictionary* j = parsed;
+
+        id enVal = j[@"enabled"];
+        if (enVal && CFGetTypeID((__bridge CFTypeRef)enVal) == CFBooleanGetTypeID()) {
+            pol.enabled = [enVal boolValue];
+        }
+
+        id listVal = j[@"allowlist"];
+        if ([listVal isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray*)listVal) {
+                std::string cid;
+                if (!nsStringToStdStringStrict(item, cid)) continue;
+                if (cid.empty() || cid.size() > 128) continue;
+                bool clean = true;
+                for (unsigned char c : cid) {
+                    if (c <= 0x20 || c == 0x7f) {
+                        clean = false;
+                        break;
+                    }
+                }
+                if (clean) pol.allowlist.insert(std::move(cid));
+            }
+        }
+
+        if ([j[@"min_interval_seconds"] isKindOfClass:[NSNumber class]]) {
+            int v = [j[@"min_interval_seconds"] intValue];
+            pol.minIntervalSeconds = std::max(1, std::min(60, v));
+        }
+        if ([j[@"max_per_minute"] isKindOfClass:[NSNumber class]]) {
+            int v = [j[@"max_per_minute"] intValue];
+            pol.maxPerMinute = std::max(1, std::min(20, v));
+        }
+    }
+    return pol;
+}
+
 void IpcServer::acceptLoop() {
     static constexpr int kMaxConcurrentClients = 8;
     while (running_.load(std::memory_order_acquire)) {
@@ -387,6 +463,7 @@ void IpcServer::handleClient(int clientFd) {
 
         if (method == "GET" && path == "/v1/status") {
             auto st = WeChatBridge::shared().status();
+            auto pol = loadSendPolicy();
             NSDictionary* resp = @{
                 @"ok": @(true),
                 @"pid": @(getpid()),
@@ -396,6 +473,9 @@ void IpcServer::handleClient(int clientFd) {
                 @"wechat_guards_ok": @(st.wechatGuardsOK),
                 @"wxgf_decoder_ready": @(st.mmdynReady),
                 @"silk_decoder_ready": @(st.silkReady),
+                @"send_enabled": @(pol.enabled),
+                @"send_allowlist_count": @(pol.allowlist.size()),
+                @"send_policy_file": toNS(sendPolicyPath_),
                 @"staging_dir": toNS(HeadlessExporter::stagingDirectory()),
                 @"error": toNS(st.error),
             };
@@ -493,6 +573,154 @@ void IpcServer::handleClient(int clientFd) {
                 @"first_message_time": @(sum.firstMessageTime),
                 @"last_message_time": @(sum.lastMessageTime),
                 @"elapsed_seconds": @(sum.elapsedSeconds),
+            };
+            sendHttpResponse(clientFd, 200, "OK", jsonDump(resp));
+            return;
+        }
+
+        if (method == "POST" && path == "/v1/send") {
+            NSData* bodyData = [NSData dataWithBytes:body.data() length:body.size()];
+            NSError* jsonErr = nil;
+            id parsed = [NSJSONSerialization JSONObjectWithData:bodyData options:0 error:&jsonErr];
+            if (![parsed isKindOfClass:[NSDictionary class]]) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json_body\"}");
+                return;
+            }
+            NSDictionary* j = parsed;
+            // Reject fuzzy chat_name sends outright; exact chat_id is mandatory.
+            if (j[@"chat_name"] != nil) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"fuzzy_chat_name_not_allowed_for_send\"}");
+                return;
+            }
+            if (![j[@"chat_id"] isKindOfClass:[NSString class]] || ![j[@"text"] isKindOfClass:[NSString class]]) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"chat_id_and_text_required\"}");
+                return;
+            }
+            std::string chatId, text;
+            if (!nsStringToStdStringStrict(j[@"chat_id"], chatId) ||
+                !nsStringToStdStringStrict(j[@"text"], text)) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_utf8_payload\"}");
+                return;
+            }
+            bool dryRun = false;
+            id dryVal = j[@"dry_run"];
+            if (dryVal != nil) {
+                if (CFGetTypeID((__bridge CFTypeRef)dryVal) != CFBooleanGetTypeID()) {
+                    sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"dry_run_must_be_boolean\"}");
+                    return;
+                }
+                dryRun = [dryVal boolValue];
+            }
+
+            if (chatId.empty() || chatId.size() > 128) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_chat_id\"}");
+                return;
+            }
+            for (unsigned char c : chatId) {
+                if (c <= 0x20 || c == 0x7f) {
+                    sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_chat_id\"}");
+                    return;
+                }
+            }
+            if (text.empty() || text.size() > 4000 || text.find('\0') != std::string::npos) {
+                sendHttpResponse(clientFd, 400, "Bad Request", "{\"ok\":false,\"error\":\"text_must_be_1_to_4000_bytes\"}");
+                return;
+            }
+
+            std::lock_guard<std::mutex> slk(sendMutex_);
+            SendPolicy pol = loadSendPolicy();
+            if (!pol.enabled) {
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": @"send_disabled",
+                    @"policy_file": toNS(sendPolicyPath_),
+                };
+                sendHttpResponse(clientFd, 403, "Forbidden", jsonDump(resp));
+                return;
+            }
+            if (pol.allowlist.count(chatId) == 0) {
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": @"chat_not_in_allowlist",
+                    @"chat_id": toNS(chatId),
+                };
+                sendHttpResponse(clientFd, 403, "Forbidden", jsonDump(resp));
+                return;
+            }
+
+            auto st = WeChatBridge::shared().status();
+            if (!st.ready || !st.loggedIn) {
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": st.ready ? @"not_logged_in" : toNS("bridge_not_ready: " + st.error),
+                };
+                sendHttpResponse(clientFd, 503, "Service Unavailable", jsonDump(resp));
+                return;
+            }
+
+            std::string displayName = WeChatBridge::shared().resolveDisplayName(chatId);
+            if (dryRun) {
+                NSDictionary* resp = @{
+                    @"ok": @(true),
+                    @"dry_run": @(true),
+                    @"sent": @(false),
+                    @"chat_id": toNS(chatId),
+                    @"chat_display_name": toNS(displayName),
+                    @"text_bytes": @(text.size()),
+                };
+                sendHttpResponse(clientFd, 200, "OK", jsonDump(resp));
+                return;
+            }
+
+            // Enforce per-chat cooldown & global sliding 60s window
+            auto now = std::chrono::steady_clock::now();
+            while (!recentSends_.empty() &&
+                   std::chrono::duration_cast<std::chrono::seconds>(now - recentSends_.front()).count() >= 60) {
+                recentSends_.pop_front();
+            }
+            auto itLast = lastSendByChat_.find(chatId);
+            if (itLast != lastSendByChat_.end()) {
+                auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - itLast->second).count();
+                if (elapsed < pol.minIntervalSeconds) {
+                    NSDictionary* resp = @{
+                        @"ok": @(false),
+                        @"error": @"rate_limited_per_chat",
+                        @"retry_after_seconds": @(pol.minIntervalSeconds - elapsed),
+                    };
+                    sendHttpResponse(clientFd, 429, "Too Many Requests", jsonDump(resp));
+                    return;
+                }
+            }
+            if (static_cast<int>(recentSends_.size()) >= pol.maxPerMinute) {
+                auto oldestElapsed = std::chrono::duration_cast<std::chrono::seconds>(now - recentSends_.front()).count();
+                NSDictionary* resp = @{
+                    @"ok": @(false),
+                    @"error": @"rate_limited_global_per_minute",
+                    @"retry_after_seconds": @(std::max<long long>(1, 60 - oldestElapsed)),
+                };
+                sendHttpResponse(clientFd, 429, "Too Many Requests", jsonDump(resp));
+                return;
+            }
+
+            std::string sendErr;
+            if (!WeChatBridge::shared().sendTextMessage(chatId, text, sendErr)) {
+                NSDictionary* resp = @{@"ok": @(false), @"error": toNS(sendErr)};
+                sendHttpResponse(clientFd, 502, "Bad Gateway", jsonDump(resp));
+                return;
+            }
+
+            auto doneAt = std::chrono::steady_clock::now();
+            recentSends_.push_back(doneAt);
+            lastSendByChat_[chatId] = doneAt;
+
+            NSDictionary* resp = @{
+                @"ok": @(true),
+                @"dry_run": @(false),
+                @"sent": @(true),
+                @"chat_id": toNS(chatId),
+                @"chat_display_name": toNS(displayName),
+                @"text_bytes": @(text.size()),
+                @"sent_at": @(static_cast<long long>(std::time(nullptr))),
             };
             sendHttpResponse(clientFd, 200, "OK", jsonDump(resp));
             return;

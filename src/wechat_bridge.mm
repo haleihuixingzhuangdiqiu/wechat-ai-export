@@ -1709,4 +1709,92 @@ bool WeChatBridge::extractMedia(const MessageRecord& msg,
     return false;
 }
 
+bool WeChatBridge::sendTextMessage(const std::string& chatId,
+                                   const std::string& text,
+                                   std::string& errOut) {
+    errOut.clear();
+    {
+        std::lock_guard<std::recursive_mutex> lk(bridgeMutex_);
+        if (!status_.ready) {
+            errOut = "headless bridge not ready: " + status_.error;
+            return false;
+        }
+    }
+    if (chatId.empty()) {
+        errOut = "empty chat_id";
+        return false;
+    }
+    if (text.empty() || text.size() > 4000 || text.find('\0') != std::string::npos) {
+        errOut = "invalid text payload (must be 1..4000 UTF-8 bytes without NUL)";
+        return false;
+    }
+
+    bool ok = false;
+    bool dispatched = runOnBusinessThread([&]() {
+        SharedPtrRaw a, b, mc;
+        if (!getMessageCenter(a, b, mc)) {
+            errOut = "not_logged_in: WeChat account session is unavailable";
+            return;
+        }
+
+        // 1. Construct official SendMessageData (0x5d8 bytes) via MakeSendMsgData (0x693c44)
+        SharedPtrRaw sendData{};
+        void* fnMakeSend = reinterpret_cast<void*>(wechatBase_ + rva::kMakeSendMsgData);
+        WXHLCallSret0(&sendData, fnMakeSend);
+        if (!sendData.ptr) {
+            releaseShared(mc);
+            releaseShared(b);
+            releaseShared(a);
+            errOut = "MakeSendMsgData returned null";
+            return;
+        }
+
+        // 2. Populate type=1 (plain text), toUser (+0x90), text (+0x5a8) using wechat.dylib's own allocator
+        auto* rawBase = reinterpret_cast<uint8_t*>(sendData.ptr);
+        uint32_t msgType = 1;
+        std::memcpy(rawBase + send_msg::kType, &msgType, sizeof(msgType));
+
+        using StrAssignInitFn = void* (*)(void*, const char*, size_t);
+        auto assignInit = reinterpret_cast<StrAssignInitFn>(wechatBase_ + rva::kStdStringAssignInit);
+        assignInit(rawBase + send_msg::kToUser, chatId.data(), chatId.size());
+        assignInit(rawBase + send_msg::kTextContent, text.data(), text.size());
+
+        // 3. Call MessageCenter::SendMessage(mc.ptr, &sendData) -> sret SendResultRaw
+        struct alignas(16) SendResultRaw {
+            uint32_t errType = 0;       // +0x00
+            uint32_t errCode = 0;       // +0x04
+            uint8_t  errMsgBuf[24]{};   // +0x08..+0x1f (wechat std::string)
+            SharedPtrRaw sentObj{};     // +0x20..+0x2f (shared_ptr)
+            uint8_t  pad[16]{};         // +0x30..+0x3f
+        } res{};
+
+        void* fnSend = reinterpret_cast<void*>(wechatBase_ + rva::kSendMessageSync);
+        WXHLCallSret2(mc.ptr, &sendData, &res, fnSend);
+
+        if (res.errType == 0 && res.errCode == 0) {
+            ok = true;
+        } else {
+            std::string nativeMsg;
+            safeReadLibcxxString(reinterpret_cast<uintptr_t>(res.errMsgBuf), nativeMsg, 1024);
+            errOut = "wechat_send_failed: type=" + std::to_string(res.errType) +
+                     " code=" + std::to_string(res.errCode) +
+                     (nativeMsg.empty() ? "" : (" msg=" + nativeMsg));
+        }
+
+        // 4. Clean up all wechat.dylib-owned objects in reverse order
+        releaseShared(res.sentObj);
+        using StrDtorFn = void (*)(void*);
+        reinterpret_cast<StrDtorFn>(wechatBase_ + rva::kStdStringDtor)(res.errMsgBuf);
+        releaseShared(sendData);
+        releaseShared(mc);
+        releaseShared(b);
+        releaseShared(a);
+    }, 15000);
+
+    if (!dispatched && errOut.empty()) {
+        errOut = "business loop dispatch timed out";
+    }
+    return dispatched && ok;
+}
+
 } // namespace wxheadless
