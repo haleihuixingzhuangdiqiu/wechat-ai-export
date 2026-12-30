@@ -845,6 +845,204 @@ def cmd_send_media(args, kind: str):
     return 0
 
 
+def synthesize_song_wav(
+    prompt: str,
+    lyrics: str,
+    out_wav: Path,
+    duration: int = 48,
+    bpm=None,
+    vocal_language: str = "zh",
+    instrumental: bool = False,
+    seed: int = -1,
+) -> Path:
+    ace_dir = Path(os.environ.get("WXEXPORT_ACESTEP_DIR", str(Path.home() / ".local/share/ACE-Step-1.5"))).expanduser()
+    ace_py = ace_dir / ".venv/bin/python"
+    if not ace_py.is_file():
+        raise RuntimeError(
+            f"未找到本机 ACE-Step 1.5 运行环境：{ace_py}\n"
+            "请先安装 ACE-Step 1.5 到 ~/.local/share/ACE-Step-1.5（或设置环境变量 WXEXPORT_ACESTEP_DIR）。"
+        )
+    ckpt_dir = ace_dir / "checkpoints"
+    if not (ckpt_dir / "acestep-v15-turbo").is_dir() or not (ckpt_dir / "vae").is_dir():
+        raise RuntimeError(
+            f"未找到 ACE-Step 1.5 权重目录：{ckpt_dir}\n"
+            "请先下载 acestep-v15-turbo / vae / Qwen3-Embedding-0.6B / acestep-5Hz-lm-1.7B 权重。"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="wx_acestep_") as tmpd:
+        worker_code = r"""
+import json, os, sys
+req = json.loads(sys.stdin.read())
+os.environ.setdefault("ACESTEP_LM_BACKEND", "mlx")
+from acestep.handler import AceStepHandler
+from acestep.llm_inference import LLMHandler
+from acestep.inference import GenerationParams, GenerationConfig, generate_music
+
+dit = AceStepHandler()
+dit.initialize_service(
+    project_root=req["ace_dir"],
+    config_path="acestep-v15-turbo",
+    device="mps",
+    use_flash_attention=False,
+    compile_model=False,
+    offload_to_cpu=False,
+    use_mlx_dit=True,
+)
+llm = LLMHandler()
+llm.initialize(
+    checkpoint_dir=os.path.join(req["ace_dir"], "checkpoints"),
+    lm_model_path="acestep-5Hz-lm-1.7B",
+    backend="mlx",
+    device="mps",
+    offload_to_cpu=False,
+)
+params = GenerationParams(
+    task_type="text2music",
+    caption=req["prompt"],
+    lyrics="[Instrumental]" if req["instrumental"] else req["lyrics"],
+    instrumental=bool(req["instrumental"]),
+    vocal_language=req["vocal_language"],
+    duration=float(req["duration"]),
+    bpm=req["bpm"],
+    inference_steps=8,
+    thinking=True,
+    seed=int(req["seed"]),
+)
+use_rand = int(req["seed"]) < 0
+cfg = GenerationConfig(
+    batch_size=1,
+    use_random_seed=use_rand,
+    seeds=None if use_rand else [int(req["seed"])],
+    audio_format="wav",
+)
+res = generate_music(dit, llm, params, cfg, save_dir=req["out_dir"])
+if not res.success or not res.audios:
+    sys.stderr.write(f"ACE-Step failed: {res.error}\n")
+    sys.exit(1)
+print(json.dumps({"path": res.audios[0]["path"]}, ensure_ascii=False))
+"""
+        req_payload = {
+            "ace_dir": str(ace_dir),
+            "out_dir": tmpd,
+            "prompt": prompt,
+            "lyrics": lyrics,
+            "instrumental": bool(instrumental),
+            "vocal_language": vocal_language,
+            "duration": int(duration),
+            "bpm": int(bpm) if bpm else None,
+            "seed": int(seed),
+        }
+        env = os.environ.copy()
+        env["ACESTEP_LM_BACKEND"] = "mlx"
+        env["TOKENIZERS_PARALLELISM"] = "false"
+        res = subprocess.run(
+            [str(ace_py), "-c", worker_code],
+            input=json.dumps(req_payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            cwd=str(ace_dir),
+            env=env,
+            timeout=300,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"ACE-Step 1.5 生成失败：{(res.stderr or res.stdout)[-600:]}")
+        gen_path = None
+        for line in reversed((res.stdout or "").splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    gen_path = json.loads(line).get("path")
+                    break
+                except Exception:
+                    pass
+        if not gen_path or not Path(gen_path).is_file():
+            raise RuntimeError("ACE-Step 1.5 未产出有效音频文件。")
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(gen_path, out_wav)
+        return out_wav
+
+
+def cmd_send_song(args):
+    prompt = (args.prompt or "").strip()
+    if not prompt:
+        print("错误：请通过 --prompt 提供歌曲风格/编曲描述。", file=sys.stderr)
+        return 2
+
+    lyrics = ""
+    if not args.instrumental:
+        if args.lyrics_file:
+            lyrics = Path(args.lyrics_file).expanduser().read_text("utf-8").strip()
+        elif args.lyrics:
+            lyrics = args.lyrics.strip()
+        if not lyrics:
+            print("错误：请提供 --lyrics / --lyrics-file，或指定 --instrumental 生成纯音乐。", file=sys.stderr)
+            return 2
+
+    max_dur = 240 if args.as_file else 58
+    if args.duration < 10 or args.duration > max_dur:
+        print(f"错误：--duration 需在 10 ～ {max_dur} 秒之间（语音条上限 58s，加 --as-file 可到 240s）。", file=sys.stderr)
+        return 2
+
+    state, _ = load_server_state()
+    saved_wav = None
+    with tempfile.TemporaryDirectory(prefix="wxsong_") as tmpd:
+        wav_path = Path(args.save_wav).expanduser().resolve() if args.save_wav else (Path(tmpd) / "song.wav")
+        if not args.json:
+            print(f"正在使用本机 ACE-Step 1.5 (MLX) 生成 {args.duration}s 歌曲...", file=sys.stderr)
+        synthesize_song_wav(
+            prompt=prompt,
+            lyrics=lyrics,
+            out_wav=wav_path,
+            duration=args.duration,
+            bpm=args.bpm,
+            vocal_language=args.lang,
+            instrumental=args.instrumental,
+            seed=args.seed,
+        )
+        if args.save_wav:
+            saved_wav = str(wav_path)
+
+        if args.as_file:
+            fake_args = argparse.Namespace(
+                chat_id=args.chat_id,
+                file=str(wav_path),
+                name=args.file_name or f"song_{args.duration}s.wav",
+                dry_run=args.dry_run,
+                json=args.json,
+            )
+            return cmd_send_media(fake_args, "file")
+
+        if not args.json:
+            print("正在将歌曲编码为微信 SILK_V3 语音条...", file=sys.stderr)
+        silk_bytes, duration_ms = encode_audio_to_silk(wav_path)
+
+    payload = {
+        "chat_id": args.chat_id,
+        "voice_silk_base64": base64.b64encode(silk_bytes).decode("ascii"),
+        "duration_ms": duration_ms,
+        "dry_run": bool(args.dry_run),
+    }
+    code, resp = api_request(state, "POST", "/v1/send-voice", body=payload, timeout=45)
+    if saved_wav:
+        resp["saved_wav"] = saved_wav
+    if args.json:
+        print(json.dumps(resp, ensure_ascii=False, indent=2))
+        return 0 if resp.get("ok") else 1
+
+    if not resp.get("ok"):
+        print(f"歌曲发送被拒绝/失败 (HTTP {code}): {resp.get('error')}", file=sys.stderr)
+        return 1
+
+    sec = resp.get("duration_ms", duration_ms) / 1000.0
+    if resp.get("dry_run"):
+        print(f"[DRY-RUN 预检通过，未实际发送] 目标：{resp.get('chat_display_name')} ({resp.get('chat_id')}) | AI 歌曲 {sec:.1f}s ({resp.get('voice_bytes')} 字节)")
+    else:
+        print(f"AI 歌曲发送成功：{resp.get('chat_display_name')} ({resp.get('chat_id')}) | {sec:.1f}s ({resp.get('voice_bytes')} 字节)")
+    if saved_wav:
+        print(f"  原始 48kHz WAV：{saved_wav}")
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(prog="wxexport", description="微信后台静默 AI 导出命令行工具（支持源文件+转文字+完整溯源）")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -945,6 +1143,23 @@ def main():
     p_sf.add_argument("--dry-run", action="store_true", help="仅预检白名单/登录态/文件，不实际发出")
     p_sf.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_sf.set_defaults(func=lambda a: cmd_send_media(a, "file"))
+
+    p_ss = sub.add_parser("send-song", help="使用本机 ACE-Step 1.5 (MLX) 生成大师级真旋律歌曲并发送（默认语音条，可 --as-file 发 48kHz 无损 WAV）")
+    p_ss.add_argument("--chat-id", required=True, help="目标精确会话 ID（严禁模糊群名；须先加入 allowlist）")
+    p_ss.add_argument("--prompt", required=True, help="音乐风格、乐器编曲与人声描述（英文效果最佳）")
+    p_ss.add_argument("--lyrics", help="带段落标签的歌词，如 '[verse]\\n...\\n[chorus]\\n...'")
+    p_ss.add_argument("--lyrics-file", help="从本地 UTF-8 文件读取歌词")
+    p_ss.add_argument("--instrumental", action="store_true", help="生成纯音乐（无人声）")
+    p_ss.add_argument("--duration", type=int, default=48, help="目标时长秒数（默认 48，语音条上限 58，--as-file 上限 240）")
+    p_ss.add_argument("--bpm", type=int, help="可选：指定 BPM 速度（如 92、118）")
+    p_ss.add_argument("--lang", default="zh", help="演唱语言代码（默认 zh，可选 en/ja/ko 等）")
+    p_ss.add_argument("--seed", type=int, default=-1, help="随机种子（默认 -1 随机）")
+    p_ss.add_argument("--save-wav", help="额外保留生成的 48kHz 录音室 WAV 文件")
+    p_ss.add_argument("--as-file", action="store_true", help="改为以原生文件附件发送 48kHz 原始 WAV（突破 60s 语音条限制）")
+    p_ss.add_argument("--file-name", help="配合 --as-file 使用：显示的文件名")
+    p_ss.add_argument("--dry-run", action="store_true", help="仅生成并完成服务端预检，不实际发出")
+    p_ss.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_ss.set_defaults(func=cmd_send_song)
 
     args = p.parse_args()
     try:

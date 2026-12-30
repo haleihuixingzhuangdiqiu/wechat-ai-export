@@ -49,7 +49,7 @@ flowchart LR
     /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" /Applications/WeChat.app/Contents/Info.plist
     dwarfdump --uuid /Applications/WeChat.app/Contents/Frameworks/wechat.dylib
     ```
-  - 预期输出版本为 `4.2.1` / `270691`，`wechat.dylib` 的 `arm64` UUID 为 `79E0571F-ED41-4320-8A27-C9B8436147C3`（或同构变体 `4C4C4409-5555-3144-A187-FD6B93754F19`）；启动时还会额外核验 28 处指令指纹确保安全。
+  - 预期输出版本为 `4.2.1` / `270691`，`wechat.dylib` 的 `arm64` UUID 为 `79E0571F-ED41-4320-8A27-C9B8436147C3`（或同构变体 `4C4C4409-5555-3144-A187-FD6B93754F19`）；启动时还会额外核验 35 处指令指纹确保安全。
 - **编译工具**：Xcode Command Line Tools（若未安装请先运行 `xcode-select --install`）与系统自带 `python3`。
 
 ---
@@ -100,7 +100,7 @@ open -a /Applications/WeChat.app
 验证安装成功：
 
 ```bash
-# 1. 检查无头后台服务状态（logged_in: true 且 28 项指纹校验全绿即就绪）
+# 1. 检查无头后台服务状态（logged_in: true 且 35 项指纹校验全绿即就绪）
 wxexport status
 
 # 2. 列出最近 20 个活跃会话
@@ -158,6 +158,17 @@ wxexport send-voice --chat-id filehelper --text "你好，这是本地克隆的�
 wxexport send-voice --chat-id filehelper --text "你好，这是本地克隆的语音"          # 本机克隆并发送微信原生绿色语音条
 wxexport send-voice --chat-id filehelper --audio ~/Downloads/clip.wav              # 也可直接将任意音频转码为语音条发出
 
+# 可选：后台无头发送原生图片 / 视频 / 文件附件（均走沙盒上传区隔离 + 白名单 + 限流）
+wxexport send-image --chat-id filehelper --file ~/Downloads/photo.png              # 发送原生图片（type=3，≤50MB）
+wxexport send-video --chat-id filehelper --file ~/Downloads/demo.mp4               # 发送原生视频（type=43，自动探测时长与首帧封面，≤200MB）
+wxexport send-file  --chat-id filehelper --file ~/Downloads/report.pdf             # 发送原生文件（type=49/subType=6，可 --name 自定义文件名，≤200MB）
+
+# 可选：本机 ACE-Step 1.5 (Apple Silicon MLX) 生成大师级真旋律 AI 歌曲并发送
+# （需预先安装 ACE-Step 1.5 至 ~/.local/share/ACE-Step-1.5，默认发语音条，加 --as-file 可发 48kHz 原声 WAV）
+wxexport send-song --chat-id filehelper \
+  --prompt "mandopop rock ballad, piano verse, soaring electric guitar chorus, emotional male vocal" \
+  --lyrics $'[verse]\n夜色落在窗台\n[chorus]\n就让星河倾泻在这一刻绽放' --duration 48 --dry-run
+
 wxexport allowlist disable                                                         # 一键恢复严格只读
 ```
 
@@ -194,7 +205,7 @@ chat.zip
 ```text
 ├── src/                        # WXHeadlessExport.dylib 完整开源源码
 │   ├── entry.mm                # 主进程检测、延迟初始化与安全退出析构
-│   ├── offsets_42199.hpp       # 4.2.1.99 UUID、RVA 与 28 项 16 字节指令指纹 Guard
+│   ├── offsets_42199.hpp       # 4.2.1.99 UUID、RVA 与 35 项 16 字节指令指纹 Guard
 │   ├── native_trampolines.s    # ARM64 x8 sret ABI 汇编跳板
 │   ├── wechat_bridge.hpp/.mm   # BusinessLoop 线程派发、会话/消息查询、MessageWrap 构造、V2 解密、WXGF/SILK 解码
 │   ├── speech_swift.swift      # macOS 26 SpeechAnalyzer / SFSpeechRecognizer 离线转文字
@@ -215,9 +226,9 @@ chat.zip
 
 ## 安全与只读边界
 
-1. **默认严格只读（发送能力显式 opt-in）**：无头模块默认仅开放只读查询与导出；可选的 `POST /v1/send`（纯文本）与 `POST /v1/send-voice`（原生 SILK_V3 语音条）默认关闭，强制精确 `chat_id` 白名单（拒绝模糊群名）、单会话冷却与全局滑动窗口限流、`dry_run` 预检。本机声音克隆完全离线运行，声纹参考音频默认存于 `~/.config/wxexport/voice_profile/`（`0600`），不上传第三方服务。
+1. **默认严格只读（发送能力显式 opt-in）**：无头模块默认仅开放只读查询与导出；可选的 `POST /v1/send`（纯文本）、`POST /v1/send-voice`（原生 SILK_V3 语音条）与 `POST /v1/send-media`（原生图片/视频/文件）默认关闭，强制精确 `chat_id` 白名单（拒绝模糊群名）、单会话冷却与全局滑动窗口限流、`dry_run` 预检。媒体上传文件先复制至微信沙盒临时区 `upload_dir`（`0700`），服务端通过 `lstat` + `realpath` 严格拦截任何沙盒外路径与软链穿越。本机声音克隆与 ACE-Step 1.5 唱歌完全离线运行，声纹参考音频默认存于 `~/.config/wxexport/voice_profile/`（`0600`），不上传第三方服务。
 2. **本机最小暴露**：IPC 仅绑定 `127.0.0.1` 随机临时端口，鉴权使用每次启动随机生成的 256-bit CSPRNG Bearer Token，状态文件以 `0600` 权限保存在微信沙盒容器目录内，微信退出时自动清理。
-3. **版本防崩保护**：启动时校验 `wechat.dylib` UUID 与 32 处入口 16 字节指令指纹；任意一项不匹配则自动静默停用无头模块，绝不拖崩微信。
+3. **版本防崩保护**：启动时校验 `wechat.dylib` UUID 与 35 处入口 16 字节指令指纹；任意一项不匹配则自动静默停用无头模块，绝不拖崩微信。
 4. **临时禁用**：无需卸载，启动微信时设置环境变量 `WXHEADLESS_DISABLE=1` 即可跳过加载无头模块。
 
 ---
