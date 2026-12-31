@@ -15,7 +15,8 @@
 | 能力模式 | 使用方式 | 适用场景 | 核心特性 |
 | :--- | :--- | :--- | :--- |
 | **1. 窗口多选导出 AI ZIP** | 在微信聊天窗口多选消息，点击底部工具栏「**AI 导出**」 | 人工精选若干条消息打包喂给 AI | 实时预览、原图/WXGF 解码、语音/视频离线转文字、一键生成 AI 友好 ZIP |
-| **2. 无头后台导出与读取（CLI）** | 微信最小化/隐藏在后台，终端或 AI Agent 直接调用 `wxexport` | 定时日报/周报、群聊总结、大批量历史归档、接入 Claude/Codex/Antigravity 等 AI Agent | **不弹窗、不抢焦点、无需打开会话、不受 UI 多选条数上限**，毫秒级导出；严格只读 |
+| **2. 无头后台导出与白名单发送（CLI）** | 微信最小化/隐藏在后台，终端或 AI Agent 直接调用 `wxexport` | 定时日报/周报、群聊总结、大批量历史归档、接入 Claude/Codex/Antigravity 等 AI Agent | **不弹窗、不抢焦点、无需打开会话、不受 UI 多选条数上限**，毫秒级导出；默认严格只读，支持可选精确白名单发送文本/语音/歌曲/图片/视频/文件 |
+| **3. 零轮询微信 ↔ AI 双向遥控桥（`WXRemoteBridge`）** | 给自己发微信消息即可触发本机 Antigravity 任务，并在微信内确认业务选项回调 | 离席手机遥控电脑干活、接收任务结果与入站看图/语音转写、单选审批回调续跑 | **基于 `kqueue + FSEvents` 零轮询事件驱动**（空闲 0 Token）、秒级回执、独立任务会话管理、SQLite 状态机与安全边界隔离，详见 [运维指南](docs/wxremote-ops.md) 与 [协议契约](docs/wxremote-p0-contracts.md) |
 
 ### 导出内容：源文件 + 转文字 + 全量溯源（专为分析与溯源设计）
 
@@ -212,7 +213,15 @@ chat.zip
 │   ├── exporter.hpp/.mm        # 溯源导出编排、音轨提取与 1MB 流式 SHA-256
 │   ├── zip_writer.hpp/.mm      # 零依赖 zlib ZIP64 打包器（含防路径穿越消毒）
 │   └── ipc_server.hpp/.mm      # 仅限 127.0.0.1 的 Bearer Token 只读 HTTP IPC
-├── cli/wxexport                # 零外部依赖 Python 3 CLI（内置绕过系统代理与强制 SHA-256 校验）
+├── cli/
+│   ├── wxexport                # 零外部依赖 Python 3 CLI（导出 + 白名单文本/语音/歌曲/图片/视频/文件发送）
+│   ├── wxremote                # 零轮询微信 ↔ Antigravity 双向遥控桥 CLI（health / doctor / reconcile / run）
+│   └── wx-ask                  # 任务内发起微信业务选项询问与回调等待 CLI
+├── remote/                     # WXRemoteBridge 零轮询守护进程、原生 kqueue+FSEvents 宿主、SQLite 状态机与入站媒体处理
+├── integrations/antigravity/   # Antigravity 配套规则、Skill、Hook 与 wx_ask MCP 适配器
+├── config/                     # WXRemoteBridge LaunchAgent 与配置模板（不含任何个人隐私）
+├── docs/                       # WXRemoteBridge 架构契约（wxremote-p0-contracts.md）与运维手册（wxremote-ops.md）
+├── tests/remote/               # WXRemoteBridge 完整自动化单测套件（121 项测试）
 ├── prebuilt/4.2.1.99/          # 4.2.1.99 聊天窗口多选导出 UI 插件（WXSelectionProbe + WXAIUI）
 ├── scripts/
 │   ├── install.sh              # 一键环境检查、编译、备份、注入、验签与安装
