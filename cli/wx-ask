@@ -1,0 +1,24 @@
+#!/usr/bin/python3 -B
+"""One business request on stdin, one terminal result on stdout."""
+import asyncio
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from remote.ask_server import ERRORS, EXITS, MAX, ask, encode, frame, result
+
+
+def main():
+    try:
+        if sys.argv[1:] != ["--json"]:
+            raise ValueError("invalid arguments")
+        raw = sys.stdin.buffer.readline(MAX+1)
+        reply = asyncio.run(ask(frame(raw if raw.endswith(b"\n") else raw+b"\n")))
+    except ERRORS:
+        reply = result("conflict")
+    sys.stdout.buffer.write(encode(reply))
+    return EXITS[reply["status"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

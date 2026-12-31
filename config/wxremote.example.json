@@ -1,0 +1,14 @@
+{
+  "account_id": "wxid_example_owner",
+  "account_dir": "wxid_example_owner_0000",
+  "channels": ["wxid_example_owner"],
+  "send_enabled": false,
+  "min_interval_seconds": 3,
+  "max_per_minute": 10,
+  "message_dir": "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_example_owner_0000/db_storage/message",
+  "service_dir": "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/WXHeadlessExport",
+  "runtime_dir": "~/.local/share/wxremote-p1",
+  "anchor_svr": null,
+  "anchor_time": null,
+  "wechat_version": "4.2.1 (270691)"
+}

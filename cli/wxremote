@@ -1,0 +1,70 @@
+#!/usr/bin/python3 -B
+"""Local control and signed-launcher entry points."""
+import argparse
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BASE))
+from remote.daemon import paths, serve
+from remote.health import RUNTIME, control, health, preflight
+from remote.host import installed, run_agent
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    run = sub.add_parser("run")
+    run.add_argument("--foreground", action="store_true", required=True)
+    sub.add_parser("_agent", help=argparse.SUPPRESS)
+    for name in ("doctor","health","preflight-only","disable","reconcile"):
+        command = sub.add_parser(name)
+        command.add_argument("--json", action="store_true")
+        if name == "doctor":
+            command.add_argument("--recheck", action="store_true")
+            command.add_argument("--no-send", action="store_true")
+        if name == "reconcile":
+            command.add_argument("--review-only", required=True, action="store_true")
+            command.add_argument("--since", type=int, required=True)
+            command.add_argument("--until", type=int, required=True)
+    args = parser.parse_args()
+    if args.cmd=="_agent":
+        await run_agent()
+        return 0
+    cfg = json.loads(args.config.read_text()) if args.config else None
+    root = paths(cfg)[2] if cfg else Path.home()/RUNTIME
+    if args.cmd=="run":
+        if cfg:
+            await serve(cfg, BASE/"build/remote/wxremote-watch")
+            return 0
+        os.execv(installed(),[str(installed()),"run"])
+    payload = {k:v for k,v in vars(args).items() if k not in ("config","cmd","json")}
+    if args.cmd=="preflight-only":
+        response = preflight(installed())
+    elif args.cmd in ("health","doctor"):
+        response = await health(root,args.cmd,**payload)
+        if args.cmd=="doctor" and args.recheck and not response["running"]:
+            diagnostic = preflight(installed())
+            diagnostic.update(loaded=response["loaded"],context="foreground")
+            if response.get("last_error") in ("tcc_blocked","permission_denied"):
+                response["foreground_access"] = diagnostic["access"]
+            else:
+                response = diagnostic
+    else:
+        response = await control(root,args.cmd,**payload)
+    print(json.dumps(response,ensure_ascii=False))
+    return int("error" in response or args.cmd=="preflight-only" and response["last_error"] is not None)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        sys.exit(asyncio.run(main()))
+    except (OSError, ValueError, KeyError, asyncio.TimeoutError) as error:
+        if "_agent" not in sys.argv:
+            print(json.dumps({"running": False, "error": type(error).__name__}))
+        sys.exit(1)
